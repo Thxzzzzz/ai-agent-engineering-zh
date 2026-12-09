@@ -376,6 +376,9 @@ console.log(`已创建 ${actionItems.length} 个工单`); // 只有这一行回�
   <li>定位上与 MCP <strong>互补</strong>：一个 agent 对内用 MCP 接工具，对外用 A2A 和其他 agent 协作。</li>
 </ul>
 <p>什么时候用 A2A 而不是把对方当成一个 MCP 工具？当对方是<strong>另一个团队或厂商维护的、有自主性的 agent</strong>，任务是异步的、有生命周期的（提交、进行中、需要输入、完成、失败），你需要跟踪它的状态而不是同步等一个返回值时。</p>
+<p>还有一段是 agent 到用户：Google 的 <strong>A2UI</strong> 在 2026-11-11 发布了 1.0，让 agent 回复一个表单、选择器之类的界面，而不只是文字。MCP 管工具、A2A 管 agent 之间、A2UI 管给人看的界面，三者分工不同。</p>
+<div class="callout note"><b>延伸：常驻、多任务的编排</b>
+<p>本章的编排者都是为一个任务临时起的。当很多任务同时在跑、事件从群聊和 PR 不断涌进来时，编排者就要变成常驻的 Router，后续消息改走订阅直达。见<a href="ch16-super-agent.html">第 16 章 Super Agent</a>。</p></div>
 
 <h2>10 · Agent Skills、AGENTS.md 与 ACP</h2>
 <h3>Agent Skills：按需加载的操作手册</h3>

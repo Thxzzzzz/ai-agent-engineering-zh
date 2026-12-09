@@ -175,6 +175,7 @@
 
 <h2>6 · 编排现成的编码 agent</h2>
 <p>多数时候你不会从零写一个编码 agent，而是<strong>编排</strong>一个现成的：Claude Code、OpenAI Codex 等。你的程序负责接需求、准备环境、启动 agent、跟进进度、汇报结果；编码 agent 负责在仓库里干活。这时你写的就是一个"外层 harness"。</p>
+<p class="callout note">这个外层 harness 一旦要同时接很多需求、常驻在群聊和 GitHub 上，就是<a href="ch16-super-agent.html">第 16 章</a>讲的 Super Agent：常驻的 Router 判断与派工，每张工单一个 Worker 会话和目录。</p>
 
 <h3>Headless 调用：把编码 agent 当成一个函数</h3>
 <table>

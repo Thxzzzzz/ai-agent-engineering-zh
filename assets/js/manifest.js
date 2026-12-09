@@ -54,6 +54,7 @@ window.COURSE = {
       name: '第五部分 · 综合',
       items: [
         { id: 'ch15', file: 'ch15-reference-architecture.html', title: '参考架构：设计一个生产级 Agent 系统', short: '参考架构', minutes: 40 },
+        { id: 'ch16', file: 'ch16-super-agent.html', title: 'Super Agent：常驻、多任务的 Agent 系统', short: 'Super Agent', minutes: 45 },
         { id: 'review', file: 'review.html', title: '复盘：两个真实项目里的知识短板', short: '真实项目复盘', minutes: 50 },
       ],
     },

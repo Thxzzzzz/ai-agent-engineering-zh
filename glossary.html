@@ -168,6 +168,17 @@ window.addEventListener('DOMContentLoaded', () => {
     ['Model routing', '模型路由', 'eval', 'ch14', '按任务难度把请求分给不同模型，简单任务用便宜的模型。'],
     ['Model fallback', '模型回退', 'eval', 'ch14', '遇到认证、限流、服务端或网络错误时切换到备用模型；输出不符合格式不应触发回退。'],
     ['Budget cap', '预算上限', 'eval', 'ch14', '按日、按月限制花费，超限时降级运行而不是继续烧钱。'],
+    ['Super Agent', '超级智能体（架构）', 'eco', 'ch16', '这里指 DeepSeek Harness 团队 2026-10 提出的架构：常驻的 Router 面对人和事件流，多个 Worker 并发各做一件事。出发点是多任务的上限取决于人的注意力。别处的"超级智能体"多是宣传用语。'],
+    ['Router / Worker', '主会话 / 工作会话', 'eco', 'ch16', 'Router 常驻、只做判断、接单、派工和代为回复；Worker 各持一张工单、独立会话与目录，向 Router 汇报。'],
+    ['Trigger', '触发事件', 'eco', 'ch16', '来自某个来源的一条不可变事件（群聊消息、PR 评论、CI 结果），是审计和幂等的单位。'],
+    ['Mandate', '授权（工单）', 'control', 'ch16', '接单时授予并记录的东西：策略版本、范围、强度（明确 / 推断）、请求者。不可变，范围要扩大就开新工单。'],
+    ['Subscription fan-out', '订阅扇出', 'eco', 'ch16', '工单订阅的线程上来了新消息，直接作为上下文送到工单，不再评估，也不增加授权。'],
+    ['Accept mode (observe)', '接单模式（只记录）', 'control', 'ch16', '主动接单的放权开关：off 只接明确请求，observe 只记录"本来会接单"，auto 才真的接。先记录、看过再放开。'],
+    ['Speculative execution', '投机执行（提前运行）', 'eco', 'ch16', '在后台先尝试复现和修复问题，确认有简单修法后才通知人。代价是算力和人审查一个没人要求过的改动的成本。'],
+    ['Watchdog', '看门狗', 'reliable', 'ch16', '独立于主系统、按定时消息运行的检查者，发现基础设施故障、Worker 卡住或跑偏。'],
+    ['Proactive agent', '主动式 agent', 'control', 'ch16', '不等指令、由事件触发自己开工的 agent。难点在于何时值得打扰人、没人要求的工作由谁授权。'],
+    ['Ambient agent', '常驻 / 环境式 agent', 'eco', 'ch16', '常驻后台监听事件流、只在需要人决定时才出现的 agent。'],
+    ['A2UI', 'A2UI 生成式界面协议', 'eco', 'ch16', 'Google 的开放协议，1.0 于 2026-11-11 发布：agent 回复一个表单、选择器之类的界面，而不只是文字。管的是 agent 到用户这一段。'],
   ];
 
   const fileOf = Object.fromEntries(window.COURSE.parts.flatMap((p) => p.items).map((i) => [i.id, i.file]));
