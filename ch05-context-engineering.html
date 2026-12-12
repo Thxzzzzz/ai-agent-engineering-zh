@@ -297,6 +297,82 @@ function truncate(text: string, tokens: number) {
   return text.slice(0, chars) + '\n…（已截断，如需完整内容请调用 read_more 工具）';
 }
 </code></pre>
+<pre data-title="context_builder.go"><code class="lang-go">
+// 稳定性决定位置：越稳定越靠前，才能命中提示缓存。常量的取值就是排序位置
+type Stability int
+
+const (
+	Static Stability = iota
+	Session
+	Append
+	Volatile
+)
+
+type Section struct {
+	Name      string
+	Stability Stability
+	Text      string
+	Priority  int // 超预算时先砍 Priority 低的
+	MinTokens int // 允许截断到的最小长度；0 表示不可截断，要么全留要么全砍
+}
+
+// 粗略估算：中文约 1 字 ≈ 1 token 以上，英文约 4 字符 ≈ 1 token。
+// 按字符（rune）数而不是 len()：len 是字节数，一个汉字占 3 个字节。
+// 生产中用服务商的 token 计数接口校准。
+func estimate(s string) int { return int(math.Ceil(float64(utf8.RuneCountInString(s)) / 1.5)) }
+
+// BuildContext 是纯函数：Section 是值类型，截断只发生在副本上，不改调用方的数据。
+func BuildContext(sections []Section, budget int) (text string, tokens int) {
+	kept := slices.Clone(sections)
+	total := 0
+	for _, s := range kept {
+		total += estimate(s.Text)
+	}
+
+	// 1. 超预算：按优先级从低到高，先截断、再整段丢弃
+	byPriority := make([]int, len(kept)) // 存下标，改的是 kept 里的元素
+	for i := range byPriority {
+		byPriority[i] = i
+	}
+	slices.SortStableFunc(byPriority, func(a, b int) int { return cmp.Compare(kept[a].Priority, kept[b].Priority) })
+	dropped := make([]bool, len(kept))
+	for _, i := range byPriority {
+		if total &lt;= budget {
+			break
+		}
+		size := estimate(kept[i].Text)
+		over := total - budget
+		if kept[i].MinTokens &gt; 0 &amp;&amp; size-over &gt;= kept[i].MinTokens {
+			kept[i].Text = truncate(kept[i].Text, size-over)
+			total -= over
+		} else {
+			dropped[i] = true
+			total -= size
+		}
+	}
+
+	// 2. 稳定的在前，易变的在后；同级保持原顺序，所以必须用稳定排序
+	var out []Section
+	for i, s := range kept {
+		if !dropped[i] {
+			out = append(out, s)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b Section) int { return cmp.Compare(a.Stability, b.Stability) })
+	parts := make([]string, len(out))
+	for i, s := range out {
+		parts[i] = "## " + s.Name + "\n" + s.Text
+	}
+	return strings.Join(parts, "\n\n"), total
+}
+
+func truncate(text string, tokens int) string {
+	runes := []rune(text)
+	chars := min(max(int(float64(tokens)*1.5)-40, 0), len(runes)) // Go 切片越界会 panic，先夹到合法范围
+	// 截断要告诉模型"还有更多"，并给出取回的方式
+	return string(runes[:chars]) + "\n…（已截断，如需完整内容请调用 read_more 工具）"
+}
+</code></pre>
 <p>这段代码体现了几个值得在真实系统里保留的设计：</p>
 <ul>
   <li><strong>上下文是一个纯函数的输出</strong>：同样的输入得到同样的字节，可以写单元测试，也天然满足"确定性序列化"。</li>

@@ -137,6 +137,26 @@ for (let step = 0; step < MAX_STEPS; step++) {
 }
 throw new Error('超过最大步数仍未完成');
 </code></pre>
+<pre data-title="agent loop 的骨架（伪代码）"><code class="lang-go">
+func agentLoop(ctx context.Context, model Model, tools []ToolSpec, prompt, goal string) (string, error) {
+	messages := []Message{system(prompt), user(goal)}
+	for step := 0; step &lt; maxSteps; step++ {
+		reply, err := model.Generate(ctx, GenerateRequest{Messages: messages, Tools: tools})
+		if err != nil {
+			return "", err
+		}
+		messages = append(messages, assistant(reply)) // 模型的回答（可能带 tool_call）
+		if len(reply.ToolCalls) == 0 {
+			return reply.Content, nil // 不再调用工具 = 完成
+		}
+		for _, call := range reply.ToolCalls {
+			result := runTool(ctx, call)                             // 你的代码执行，可做权限检查
+			messages = append(messages, toolResult(call.ID, result)) // 结果回灌，形成反馈
+		}
+	}
+	return "", errors.New("超过最大步数仍未完成")
+}
+</code></pre>
 
 <div class="callout note"><b>工程师视角</b>
 <p>"模型决定做什么，代码决定能不能做、怎么做"——这条分工贯穿整门课。模型是不可靠的决策者，你的代码是可靠的执行者和守门员。权限、幂等、审批、预算，全部长在代码这一侧。</p></div>

@@ -245,8 +245,11 @@
     bash: 'if then else fi for do done while case esac function export echo cd mkdir bun npm npx git gh curl',
     yaml: 'true false null',
     json: 'true false null',
+    go: 'break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var nil true false iota',
   };
-  const ALIAS = { js: 'ts', javascript: 'ts', typescript: 'ts', tsx: 'ts', python: 'py', sh: 'bash', shell: 'bash', zsh: 'bash', yml: 'yaml' };
+  // 着色成类型的词：TS 按首字母大写，Go 用内建类型（Go 的大写标识符是导出名，不一定是类型）
+  const GO_TYPES = new Set('any bool byte comparable error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr'.split(' '));
+  const ALIAS = { golang: 'go', js: 'ts', javascript: 'ts', typescript: 'ts', tsx: 'ts', python: 'py', sh: 'bash', shell: 'bash', zsh: 'bash', yml: 'yaml' };
 
   function highlight(code, lang) {
     lang = ALIAS[lang] || lang;
@@ -266,7 +269,7 @@
       else if (str) out += `<span class="tok-s">${Course.escape(str)}</span>`;
       else if (num) out += `<span class="tok-n">${num}</span>`;
       else if (word && kw.has(word)) out += `<span class="tok-k">${word}</span>`;
-      else if (word && lang === 'ts' && /^[A-Z]/.test(word)) out += `<span class="tok-t">${word}</span>`;
+      else if (word && ((lang === 'ts' && /^[A-Z]/.test(word)) || (lang === 'go' && GO_TYPES.has(word)))) out += `<span class="tok-t">${word}</span>`;
       else out += Course.escape(tok);
       last = re.lastIndex;
     }
@@ -292,6 +295,43 @@
       });
       pre.append(btn);
     });
+  }
+
+  // ---------- TypeScript / Go 双版本 ----------
+  // 一个 lang-ts 块后面紧跟 lang-go 块时，合成一组并加切换按钮；选择对全站生效并记住
+  const LANGS = { ts: 'TypeScript', go: 'Go' };
+  function setupCodeLangs() {
+    const groups = [];
+    document.querySelectorAll('pre > code.lang-ts').forEach((code) => {
+      const pre = code.parentElement;
+      const alt = pre.nextElementSibling;
+      if (!alt || alt.tagName !== 'PRE' || !alt.querySelector(':scope > code.lang-go')) return;
+      const group = Course.el('div', { class: 'code-langs' });
+      const bar = Course.el('div', { class: 'lang-switch', role: 'group', 'aria-label': '代码语言' });
+      pre.before(group);
+      group.append(bar, pre, alt);
+      group.panes = { ts: pre, go: alt };
+      for (const [k, label] of Object.entries(LANGS)) {
+        bar.append(Course.el('button', { type: 'button', 'data-lang': k, text: label, onclick: () => choose(k, group) }));
+      }
+      groups.push(group);
+    });
+    if (!groups.length) return;
+    const show = (lang) => {
+      for (const g of groups) {
+        for (const [k, pane] of Object.entries(g.panes)) pane.hidden = k !== lang;
+        g.querySelectorAll('.lang-switch button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.lang === lang)));
+      }
+    };
+    // 切换会改变上方所有代码块的高度；以被点的那组为锚点，保持它在屏幕上的位置不动
+    const choose = (lang, anchor) => {
+      const before = anchor.getBoundingClientRect().top;
+      show(lang);
+      store.set('codeLang', lang);
+      scrollBy({ top: anchor.getBoundingClientRect().top - before, behavior: 'instant' });
+    };
+    const saved = store.get('codeLang', 'ts');
+    show(LANGS[saved] ? saved : 'ts');
   }
 
   // ---------- 表格横向滚动 ----------
@@ -498,6 +538,7 @@
     buildLayout();
     wrapTables();
     setupCode();
+    setupCodeLangs();
     setupAnims();
     setupDiagrams();
     setupTabs();

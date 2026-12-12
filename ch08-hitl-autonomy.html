@@ -141,6 +141,73 @@ export async function executeApproved(p: Proposal, deps: Deps): Promise&lt;void&
   }
 }
 </code></pre>
+<pre data-title="proposal.go"><code class="lang-go">
+type ProposalKind string // reply | create_task | update_event | send_external_email
+
+type ProposalStatus string
+
+const (
+	StatusPending   ProposalStatus = "pending"
+	StatusApproved  ProposalStatus = "approved"
+	StatusExecuting ProposalStatus = "executing"
+	StatusDone      ProposalStatus = "done"
+	StatusFailed    ProposalStatus = "failed"
+	StatusRejected  ProposalStatus = "rejected"
+	StatusExpired   ProposalStatus = "expired"
+)
+
+type Target struct {
+	PersonID       *string // nil：对方不在人物档案里
+	ConversationID string
+}
+
+type Choice struct {
+	Index  int
+	Text   *string // 用户改写后的正文；nil 表示原样采用候选
+	Reason *string
+}
+
+type Proposal struct {
+	ID           string
+	Kind         ProposalKind
+	Target       Target
+	Options      []string // 模型给出的候选（如两个不同语气的草稿）
+	Evidence     []string // 依据的消息 ID，审批卡上可跳转原文
+	Confidence   float64  // 模型自评，只作为护栏之一，不作为唯一依据
+	Status       ProposalStatus
+	AutoApproved bool
+	Chosen       *Choice // 用户改写与理由；自动批准时为 nil
+}
+
+var ErrNotApproved = errors.New("提案未处于 approved 状态")
+
+// 执行器只有一个入口，只接受 approved；没有"直接发"的函数
+func ExecuteApproved(ctx context.Context, p Proposal, deps Deps) error {
+	if p.Status != StatusApproved {
+		return fmt.Errorf("提案 %s 状态为 %s，拒绝执行: %w", p.ID, p.Status, ErrNotApproved)
+	}
+	idx := 0
+	if p.Chosen != nil {
+		idx = p.Chosen.Index
+	}
+	if idx &lt; 0 || idx &gt;= len(p.Options) {
+		return fmt.Errorf("提案 %s 的候选下标 %d 越界", p.ID, idx)
+	}
+	text := p.Options[idx]
+	if p.Chosen != nil &amp;&amp; p.Chosen.Text != nil {
+		text = *p.Chosen.Text
+	}
+	if err := deps.Store.Transition(ctx, p.ID, StatusApproved, StatusExecuting); err != nil {
+		return err
+	}
+	err := deps.Sender.Send(ctx, SendRequest{To: p.Target, Text: text, IdempotencyKey: "proposal:" + p.ID})
+	if err != nil {
+		// 发送失败是提案的一个状态而不是执行器的错误：回到可重试状态，由人决定，见第 10 章
+		return deps.Store.Fail(ctx, p.ID, err.Error())
+	}
+	return deps.Store.Transition(ctx, p.ID, StatusExecuting, StatusDone)
+}
+</code></pre>
 
 <div class="callout tip"><b>一个可以写进代码审查清单的规则</b>
 <p>在代码库里搜索所有"发送类"API 的调用点（发邮件、发消息、改日程、建工单），每一个都必须只出现在执行器里。任何在分析、工具循环或回调里直接调用的地方，都是绕过审批的后门。</p></div>
@@ -266,6 +333,69 @@ export function decide(p: Proposal, ctx: PolicyContext): Decision {
   return failed.length ? { kind: 'card', failed } : { kind: 'auto', notify: level === 2 };
 }
 </code></pre>
+<pre data-title="policy.go —— 矩阵给上限，护栏决定这一次"><code class="lang-go">
+type Level int // 0 丢弃 · 1 出卡 · 2 自动并通知 · 3 静默自动
+
+type DecisionKind string
+
+const (
+	Drop DecisionKind = "drop"
+	Card DecisionKind = "card" // 出卡等审批，Failed 记录未通过的护栏
+	Auto DecisionKind = "auto" // Notify：L2 通知记账，L3 静默
+)
+
+type Decision struct {
+	Kind   DecisionKind
+	Failed []string
+	Notify bool
+}
+
+func Decide(p Proposal, ctx PolicyContext) Decision {
+	level, ok := ctx.Matrix[Cell{actionOf(p), objectOf(p, ctx.People)}]
+	if !ok {
+		level = 1 // 矩阵里没有的格子按 L1 处理
+	}
+	switch level {
+	case 0:
+		return Decision{Kind: Drop}
+	case 1:
+		return Decision{Kind: Card}
+	}
+
+	var failed []string
+	conv := p.Target.ConversationID
+	if ctx.Paused {
+		failed = append(failed, "全局暂停")
+	}
+	if !ctx.AllowConversations[conv] {
+		failed = append(failed, "会话不在白名单")
+	}
+	if ctx.IsGroup &amp;&amp; !ctx.MentionedMe {
+		failed = append(failed, "群聊未点名")
+	}
+	if p.Confidence &lt; ctx.MinConfidence {
+		failed = append(failed, fmt.Sprintf("置信度 %.2f 低于阈值", p.Confidence))
+	}
+	if ctx.AutoCountLastHour(conv) &gt;= ctx.MaxPerHour {
+		failed = append(failed, "超过每小时上限")
+	}
+	if ctx.InQuietHours(ctx.Now) {
+		failed = append(failed, "静默时段")
+	}
+	// 入站消息和草稿两侧都查
+	if hitsKeywords(slices.Concat(ctx.InboundTexts, p.Options), ctx.DenyKeywords) {
+		failed = append(failed, "命中敏感词")
+	}
+	if ctx.BotPingPongSuspected {
+		failed = append(failed, "疑似机器人对话")
+	}
+
+	if len(failed) &gt; 0 {
+		return Decision{Kind: Card, Failed: failed}
+	}
+	return Decision{Kind: Auto, Notify: level == 2}
+}
+</code></pre>
 <p>两个细节：护栏失败时把原因写进日志和卡片（"本可自动，但命中敏感词"），用户才能理解系统的行为；自动执行的只取<strong>第一个</strong>候选，多选一本来就是人的工作。</p>
 
 <h2>6 · 什么时候值得打扰用户</h2>
@@ -330,6 +460,66 @@ const state = await RunState.fromString(agent, await db.takeRun(runId)); // 原�
 for (const item of state.getInterruptions()) state.approve(item);
 result = await run(agent, state);
 </code></pre>
+<pre data-title="审批中断与恢复（Go，不依赖框架手写）"><code class="lang-go">
+// Go 这边不依赖 Agents 框架，同一机制在第 4 章的循环上手写：
+// Run 遇到需要审批、且还没被批准的工具调用就停下，把它放进 Interruptions 返回。
+type Tool struct {
+	Spec          ToolSpec
+	NeedsApproval func(args json.RawMessage) (bool, error)
+	Execute       func(ctx context.Context, args json.RawMessage) (string, error)
+}
+
+// RunState 是纯数据：对话历史 + 待审批的调用 + 已批准的调用 ID，可以直接 JSON 序列化
+type RunState struct {
+	Messages      []Message  `json:"messages"`
+	Interruptions []ToolCall `json:"interruptions"`
+	Approved      []string   `json:"approved"`
+}
+
+type emailArgs struct {
+	To   string `json:"to"`
+	Body string `json:"body"`
+}
+
+// NewTool 把 JSON 参数严格解码成 emailArgs 再交给两个函数（第 3 章的校验）
+var sendEmail = NewTool(
+	ToolSpec{Name: "send_email", Description: "给指定收件人发邮件", InputSchema: emailSchema},
+	func(a emailArgs) bool { return !strings.HasSuffix(a.To, "@example.com") }, // 外部收件人才需审批
+	func(ctx context.Context, a emailArgs) (string, error) { return mailer.Send(ctx, a.To, a.Body) },
+)
+
+func startRun(ctx context.Context, db *sql.DB, runID string) error {
+	state, err := Run(ctx, assistant, RunState{Messages: []Message{{Role: RoleUser, Content: "把月报发给客户"}}})
+	if err != nil || len(state.Interruptions) == 0 {
+		return err
+	}
+	// 等待可能很久：把状态序列化后存到服务端（快照本身不带鉴权，不能交给客户端）
+	snapshot, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `INSERT INTO pending_runs (id, state) VALUES (?, ?)`, runID, snapshot)
+	return err
+}
+
+// ……用户在界面上点了批准之后：
+func approveRun(ctx context.Context, db *sql.DB, runID string) (RunState, error) {
+	var snapshot []byte
+	// DELETE … RETURNING 原子地取出并删除：同一份快照只能恢复一次，防止重放
+	err := db.QueryRowContext(ctx, `DELETE FROM pending_runs WHERE id = ? RETURNING state`, runID).Scan(&amp;snapshot)
+	if err != nil {
+		return RunState{}, fmt.Errorf("取出挂起的运行 %s: %w", runID, err)
+	}
+	var state RunState
+	if err := json.Unmarshal(snapshot, &amp;state); err != nil {
+		return RunState{}, err
+	}
+	for _, call := range state.Interruptions {
+		state.Approved = append(state.Approved, call.ID)
+	}
+	return Run(ctx, assistant, state)
+}
+</code></pre>
 <p>官方文档特别提醒：序列化的快照<strong>没有鉴权</strong>，应保存在服务端，并且<strong>原子地消费</strong>，防止同一次批准被重放两次。审批人的身份要从你自己的登录会话里取，不能相信请求体里自报的身份。还要注意：原子消费只防止"同一个快照恢复两次"，<strong>并不保证工具的副作用恰好执行一次</strong>——发邮件这类工具自己仍要带幂等键（第 10 章）。</p>
 </div>
 <div class="tab-panel" data-label="LangGraph">
@@ -349,6 +539,55 @@ async function approveAndSend(state: State) {
 await graph.invoke(new Command({ resume: { action: 'approve', text: null } }), {
   configurable: { thread_id: threadId },
 });
+</code></pre>
+<pre data-title="节点内中断与恢复（Go，不依赖框架手写）"><code class="lang-go">
+// Go 这边不依赖 LangGraph，"节点内中断、恢复时整节点重跑"的语义手写出来是这样：
+var ErrInterrupted = errors.New("节点暂停，等待人工输入")
+
+type NodeRuntime struct {
+	resumes []json.RawMessage // 这个线程已收到的恢复值，按 Interrupt 的调用顺序存放
+	next    int
+	Pending json.RawMessage // 暂停时交给审批界面展示的内容
+}
+
+// 第 i 次调用时，若已有第 i 个恢复值就解码返回；否则记下待展示内容并返回 ErrInterrupted
+func (rt *NodeRuntime) Interrupt(payload, out any) error {
+	i := rt.next
+	rt.next++ // 恢复值按调用顺序的下标匹配，所以同一节点里多次 Interrupt 的顺序必须稳定
+	if i &lt; len(rt.resumes) {
+		return json.Unmarshal(rt.resumes[i], out)
+	}
+	p, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	rt.Pending = p
+	return ErrInterrupted
+}
+
+func approveAndSend(ctx context.Context, rt *NodeRuntime, s State) (State, error) {
+	// ⚠️ 恢复时整个节点会从头重跑：Interrupt 之前的代码会再执行一遍
+	var d Approval
+	if err := rt.Interrupt(Draft{Draft: s.Draft, To: s.To}, &amp;d); err != nil {
+		return s, err // 第一次运行到这里暂停；必须原样返回，吞掉 ErrInterrupted 就不会暂停
+	}
+	if d.Action != "approve" {
+		s.Status = "rejected"
+		return s, nil
+	}
+	text := s.Draft
+	if d.Text != nil {
+		text = *d.Text
+	}
+	if err := mailer.SendIdempotent(ctx, s.To, text, s.ProposalID); err != nil { // 幂等键：提案 ID
+		return s, err
+	}
+	s.Status = "sent"
+	return s, nil
+}
+
+// 恢复：把恢复值追加到线程的检查点里，再把节点从头跑一遍
+// err := graph.Resume(ctx, threadID, Approval{Action: "approve"})
 </code></pre>
 <p>三个必须知道的坑：</p>
 <ul>

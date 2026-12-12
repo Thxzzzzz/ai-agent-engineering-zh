@@ -133,7 +133,7 @@
 
 <h2>5 · 关键设计一：审批策略与沙箱是两件事</h2>
 <p>先看两个类型定义，它们在 <a href="https://github.com/openai/codex/blob/9f3cb259535c72de6960cc837ac705a780c62995/codex-rs/protocol/src/protocol.rs#L1171" target="_blank" rel="noopener"><code>protocol/src/protocol.rs</code></a> 里紧挨着：</p>
-<pre data-title="codex-rs/protocol/src/protocol.rs（节选并简化，中文注释为本课所加；Apache-2.0）"><code class="lang-ts">
+<pre data-title="codex-rs/protocol/src/protocol.rs（节选并简化，中文注释为本课所加；Apache-2.0）"><code class="lang-rust">
 pub enum AskForApproval {
     /// Internal policy for projects marked untrusted. Commands require
     /// approval unless an explicit exec policy rule allows them.

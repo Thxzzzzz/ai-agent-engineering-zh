@@ -118,6 +118,28 @@ export function requestSignal(parent: AbortSignal | undefined, idleMs: number, t
   return { signal: AbortSignal.any(signals), touch, dispose: () =&gt; clearTimeout(timer) };
 }
 </code></pre>
+<pre data-title="把用户取消、空闲超时和总时长上限合并成一个信号"><code class="lang-go">
+var (
+	ErrStreamIdle   = errors.New("流式响应空闲超时")
+	ErrRequestTotal = errors.New("请求超过总时长上限")
+)
+
+// requestContext 在用户的 ctx 之下再挂两道超时：每收到一个流事件就调用 touch()；
+// 超过 idle 没有新事件或超过 total 都会取消返回的 ctx，用 context.Cause(ctx) 区分是哪一种。
+// 请求结束后必须调用 cancel，释放计时器。
+func requestContext(parent context.Context, idle, total time.Duration) (ctx context.Context, touch, cancel func()) {
+	idleCtx, cancelIdle := context.WithCancelCause(parent) // 父 ctx（用户取消）自动传下来，不用手动合并
+	ctx, cancelTotal := context.WithTimeoutCause(idleCtx, total, ErrRequestTotal)
+	timer := time.AfterFunc(idle, func() { cancelIdle(ErrStreamIdle) })
+	touch = func() { timer.Reset(idle) }
+	cancel = func() {
+		timer.Stop()
+		cancelTotal()
+		cancelIdle(nil)
+	}
+	return ctx, touch, cancel
+}
+</code></pre>
 
 <h2>6 · 提示缓存：最大的成本杠杆</h2>
 <p>agent 的输入远多于输出：每一步都要把系统提示、工具定义和越来越长的历史重新发一遍。Manus 团队在《Context Engineering for AI Agents》（2025-07-18）里给出的数据是，他们的 agent 输入与输出的 token 比大约 <strong>100:1</strong>，并把 <strong>KV-cache 命中率</strong>称为生产级 agent 最重要的单一指标——在他们引用的价格下，缓存命中的输入 token 比未命中便宜 10 倍。</p>
@@ -204,6 +226,14 @@ const cost =
    + cacheReadTokens * inputPrice * readMultiplier
    + cacheWriteTokens * inputPrice * writeMultiplier
    + outputTokens * outputPrice) / 1_000_000;
+</code></pre>
+<pre data-title="成本公式"><code class="lang-go">
+// 单价按"每百万 token"计；read / write 是相对基础输入价的倍数
+// token 数是整数、单价是浮点数：Go 不做隐式数值转换，要显式转成 float64
+cost := (float64(uncachedInput)*inputPrice +
+	float64(cacheReadTokens)*inputPrice*readMultiplier +
+	float64(cacheWriteTokens)*inputPrice*writeMultiplier +
+	float64(outputTokens)*outputPrice) / 1_000_000
 </code></pre>
 <p>agent 的成本还要乘上<strong>每个任务的步数</strong>和<strong>任务量</strong>，而且每一步的输入都比上一步长（历史在增长）。用下面的计算器体会各个参数的杠杆大小。单价请填你所用模型的官方价格，默认值只是示例：</p>
 
@@ -296,6 +326,50 @@ export async function withFallback&lt;R&gt;(refs: ModelRef[], fn: (ref: ModelRef
     }
   }
   throw last;
+}
+</code></pre>
+<pre data-title="只在“换个模型可能有用”的错误上回退"><code class="lang-go">
+type ModelRef = string
+
+// StatusError 由模型适配器返回，带上游 HTTP 状态码。
+type StatusError struct {
+	Status int
+	Err    error
+}
+
+func (e *StatusError) Error() string { return fmt.Sprintf("HTTP %d: %v", e.Status, e.Err) }
+func (e *StatusError) Unwrap() error { return e.Err }
+
+// 认证失败、配额用尽、限流、5xx、网络错误：换一个模型可能就好了。
+// 输出不符合 schema：换模型不一定好，应该在同一模型上带着错误信息重试（第 3 章）。
+func isFallbackWorthy(err error) bool {
+	// 调用方取消或超时不回退。要先判断：http.Client 返回的 *url.Error 也实现了 net.Error
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var se *StatusError
+	if errors.As(err, &amp;se) {
+		return se.Status == 401 || se.Status == 403 || se.Status == 429 || se.Status &gt;= 500
+	}
+	var ne net.Error // 连接被拒、DNS 失败等网络错误
+	return errors.As(err, &amp;ne)
+}
+
+func withFallback[R any](ctx context.Context, refs []ModelRef, fn func(context.Context, ModelRef) (R, error)) (R, error) {
+	var zero R
+	last := errors.New("没有配置任何模型")
+	for _, ref := range refs {
+		r, err := fn(ctx, ref)
+		if err == nil {
+			return r, nil
+		}
+		if !isFallbackWorthy(err) {
+			return zero, err
+		}
+		slog.Warn("模型调用失败，切换下一个", "model", ref, "err", err)
+		last = fmt.Errorf("模型 %s：%w", ref, err)
+	}
+	return zero, last
 }
 </code></pre>
 

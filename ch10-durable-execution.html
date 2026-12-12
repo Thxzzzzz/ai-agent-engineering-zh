@@ -126,6 +126,57 @@ export function transition(db: Database, id: string, from: string, to: string, n
   tx();
 }
 </code></pre>
+<pre data-title="transition.go（database/sql）"><code class="lang-go">
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
+
+var allowed = map[string][]string{
+	"pending":   {"approved", "rejected", "expired"},
+	"approved":  {"executing", "expired"},
+	"executing": {"done", "failed", "pending"}, // pending 仅用于崩溃恢复
+	"failed":    {"pending"},
+}
+
+var (
+	ErrIllegalTransition = errors.New("非法迁移")
+	ErrStaleStatus       = errors.New("提案状态已变化（可能被并发处理）")
+)
+
+// note 为空字符串时记为 NULL
+func Transition(ctx context.Context, db *sql.DB, id, from, to, note string) error {
+	if !slices.Contains(allowed[from], to) {
+		return fmt.Errorf("%w %s → %s", ErrIllegalTransition, from, to)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // Commit 之后再调用是空操作
+	now := time.Now().UnixMilli()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE proposals SET status = ?, updated_at = ? WHERE id = ? AND status = ?`, to, now, id, from)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return fmt.Errorf("提案 %s 已不在 %s 状态: %w", id, from, ErrStaleStatus)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO proposal_events (proposal_id, from_status, to_status, note, at) VALUES (?, ?, ?, ?, ?)`,
+		id, from, to, sql.NullString{String: note, Valid: note != ""}, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+</code></pre>
 
 <div class="callout tip"><b>条件更新就是你的锁</b>
 <p><code>WHERE status = ?</code> 让"检查状态"和"修改状态"成为一个原子操作。不要先 <code>SELECT</code> 看状态、再在应用代码里判断、再 <code>UPDATE</code>——两步之间别的进程（比如另一个审批入口）可能已经改了它。</p></div>
@@ -189,6 +240,116 @@ export async function dispatchOnce(db: Database, sender: Sender) {
   }
 }
 </code></pre>
+<pre data-title="outbox.go —— 批准与入队在同一事务，分发器带幂等键发送"><code class="lang-go">
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+)
+
+type Sender interface {
+	Send(ctx context.Context, payload json.RawMessage, idempotencyKey string) (messageID string, err error)
+}
+
+var ErrNotPending = errors.New("提案已被处理或已失效")
+
+func Approve(ctx context.Context, db *sql.DB, proposalID, text, approver string) error {
+	sum := sha256.Sum256([]byte(text))
+	key := fmt.Sprintf("proposal:%s:%x", proposalID, sum[:8])   // 正文哈希的前 16 个十六进制字符
+	payload, _ := json.Marshal(map[string]string{"text": text}) // 只含字符串，编码不会失败
+	return inTx(ctx, db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE proposals SET status = 'approved', approved_by = ?, final_text = ? WHERE id = ? AND status = 'pending'`,
+			approver, text, proposalID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrNotPending
+		}
+		// 同一事务写入 outbox：要么两者都成功，要么都没发生
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO outbox (idempotency_key, proposal_id, payload, status, attempts) VALUES (?, ?, ?, 'queued', 0)`,
+			key, proposalID, string(payload))
+		return err
+	})
+}
+
+func DispatchOnce(ctx context.Context, db *sql.DB, sender Sender) error {
+	var row struct {
+		rowID                    int64
+		key, proposalID, payload string
+		attempts                 int
+	}
+	err := db.QueryRowContext(ctx, `SELECT rowid, idempotency_key, proposal_id, payload, attempts
+		FROM outbox WHERE status = 'queued' ORDER BY rowid LIMIT 1`,
+	).Scan(&amp;row.rowID, &amp;row.key, &amp;row.proposalID, &amp;row.payload, &amp;row.attempts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	claimed := false
+	err = inTx(ctx, db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`UPDATE outbox SET status = 'sending', attempts = attempts + 1 WHERE rowid = ? AND status = 'queued'`, row.rowID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return nil // 被别的分发器抢走了
+		}
+		claimed = true
+		_, err = tx.ExecContext(ctx,
+			`UPDATE proposals SET status = 'executing' WHERE id = ? AND status IN ('approved', 'executing')`, row.proposalID)
+		return err
+	})
+	if err != nil || !claimed {
+		return err
+	}
+
+	messageID, sendErr := sender.Send(ctx, json.RawMessage(row.payload), row.key)
+	if sendErr == nil {
+		return inTx(ctx, db, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `UPDATE outbox SET status = 'sent', result = ? WHERE rowid = ?`, messageID, row.rowID); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `UPDATE proposals SET status = 'done', result = ? WHERE id = ?`, messageID, row.proposalID)
+			return err
+		})
+	}
+	status := "failed"
+	if IsRetryable(sendErr) &amp;&amp; row.attempts+1 &lt; 3 {
+		status = "queued" // 重新入队，重试用同一个幂等键
+	}
+	return inTx(ctx, db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE outbox SET status = ?, last_error = ? WHERE rowid = ?`, status, sendErr.Error(), row.rowID); err != nil {
+			return err
+		}
+		if status == "queued" {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE proposals SET status = 'failed', error = ? WHERE id = ?`, sendErr.Error(), row.proposalID)
+		return err
+	})
+}
+
+// inTx：fn 返回 error 就回滚，否则提交
+func inTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // Commit 之后再调用是空操作
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+</code></pre>
 
 <h3>动手：故障注入沙盒</h3>
 <p>选一个故障场景，对比"朴素实现"（批准后直接调用发送，失败就重试，重启时重跑未完成的任务）和"outbox + 幂等键"，看收件人最终收到几条消息：</p>
@@ -249,6 +410,48 @@ export function isRetryable(err: unknown): boolean {
   const status = (err as { status?: number }).status;
   if (status === 429 || (status !== undefined &amp;&amp; status &gt;= 500)) return true;
   return /ECONNRESET|ETIMEDOUT|ENOTFOUND|socket hang up|Unable to connect/i.test(String(err));
+}
+</code></pre>
+<pre data-title="retry.go —— 指数退避 + 抖动，只重试可重试的错误"><code class="lang-go">
+type RetryOptions struct {
+	Max  int
+	Base time.Duration
+	Cap  time.Duration
+}
+
+var DefaultRetry = RetryOptions{Max: 3, Base: 500 * time.Millisecond, Cap: 8 * time.Second}
+
+func WithRetry[T any](ctx context.Context, opts RetryOptions, fn func(ctx context.Context, attempt int) (T, error)) (T, error) {
+	for attempt := 1; ; attempt++ {
+		v, err := fn(ctx, attempt)
+		if err == nil || !IsRetryable(err) || attempt &gt;= opts.Max {
+			return v, err
+		}
+		exp := min(opts.Cap, opts.Base&lt;&lt;(attempt-1))
+		// "full jitter"：在 [0, exp) 里随机等待，避免大量客户端同时重试；ctx 取消时立即放弃
+		select {
+		case &lt;-time.After(rand.N(exp)):
+		case &lt;-ctx.Done():
+			return v, errors.Join(err, ctx.Err())
+		}
+	}
+}
+
+// HTTPError 由调用方在拿到非 2xx 响应时返回，让重试逻辑能看到状态码
+type HTTPError struct{ Status int }
+
+func (e *HTTPError) Error() string { return "HTTP " + http.StatusText(e.Status) }
+
+func IsRetryable(err error) bool {
+	var httpErr *HTTPError
+	if errors.As(err, &amp;httpErr) {
+		return httpErr.Status == http.StatusTooManyRequests || httpErr.Status &gt;= 500
+	}
+	// 网络层：连接被重置或拒绝、DNS 解析失败、超时
+	var netErr net.Error
+	var dnsErr *net.DNSError
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.As(err, &amp;dnsErr) || (errors.As(err, &amp;netErr) &amp;&amp; netErr.Timeout())
 }
 </code></pre>
 
@@ -326,6 +529,61 @@ export class Batcher&lt;T&gt; {
     this.buffers.delete(key);
     this.flush(key, items); // flush 内部把批次写入持久队列，而不是直接在内存里分析
   }
+}
+</code></pre>
+<pre data-title="batcher.go —— 安静 N 秒或累计 M 条触发"><code class="lang-go">
+type batch[T any] struct {
+	items []T
+	timer *time.Timer
+	gen   int // 每次 Push 加一，用来识别过期的定时器回调
+}
+
+// Batcher 按 key 去抖。定时器回调跑在别的 goroutine 上，所以要加锁；flush 在锁外调用，
+// 这样 flush 里再 Push 也不会死锁。
+type Batcher[T any] struct {
+	mu       sync.Mutex
+	buffers  map[string]*batch[T]
+	quiet    time.Duration
+	maxItems int
+	flush    func(key string, items []T) // 内部把批次写入持久队列，而不是直接在内存里分析
+}
+
+func NewBatcher[T any](quiet time.Duration, maxItems int, flush func(string, []T)) *Batcher[T] {
+	return &amp;Batcher[T]{buffers: map[string]*batch[T]{}, quiet: quiet, maxItems: maxItems, flush: flush}
+}
+
+func (b *Batcher[T]) Push(key string, item T) {
+	b.mu.Lock()
+	buf := b.buffers[key]
+	if buf == nil {
+		buf = &amp;batch[T]{}
+		b.buffers[key] = buf
+	} else {
+		buf.timer.Stop()
+	}
+	buf.items = append(buf.items, item)
+	if len(buf.items) &gt;= b.maxItems {
+		delete(b.buffers, key)
+		b.mu.Unlock()
+		b.flush(key, buf.items)
+		return
+	}
+	buf.gen++
+	gen := buf.gen
+	buf.timer = time.AfterFunc(b.quiet, func() { b.fire(key, buf, gen) })
+	b.mu.Unlock()
+}
+
+// fire 由定时器触发。Stop 拦不住已经在等锁的回调，所以先确认它仍是这一批最新的定时器
+func (b *Batcher[T]) fire(key string, buf *batch[T], gen int) {
+	b.mu.Lock()
+	if b.buffers[key] != buf || buf.gen != gen {
+		b.mu.Unlock()
+		return
+	}
+	delete(b.buffers, key)
+	b.mu.Unlock()
+	b.flush(key, buf.items)
 }
 </code></pre>
 <p>注意内存里的缓冲在崩溃时会丢失。由于消息本身已经先落库（"去重落库"那一步），恢复时只需找出"已入库但还没被任何批次分析过"的消息重新入批即可——这又是"状态在外部"原则的一次应用。</p>

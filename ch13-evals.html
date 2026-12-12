@@ -348,6 +348,188 @@ export async function runEval(tasks: Task[], agent: Agent, k = 3) {
   return { rows, passAtK, passHatK, unknown };
 }
 </code></pre>
+<pre data-title="eval/runner.go"><code class="lang-go">
+type Verdict string
+
+const (
+	Pass    Verdict = "pass"
+	Fail    Verdict = "fail"
+	Unknown Verdict = "unknown"
+)
+
+// Grade 同时是 judge 的结构化输出：reason 排在 verdict 前面，让模型先写理由再下结论
+type Grade struct {
+	Reason  string  `json:"reason"`
+	Verdict Verdict `json:"verdict"`
+}
+
+// Validate 让 Grade 满足第 3 章的 llm.Validator：解码器不检查枚举取值，这里补上
+func (g Grade) Validate() error {
+	switch g.Verdict {
+	case Pass, Fail, Unknown:
+	default:
+		return fmt.Errorf(`verdict：应为 "pass" | "fail" | "unknown"，收到 %q`, g.Verdict)
+	}
+	if g.Reason == "" {
+		return errors.New("reason：不能为空，先写判断依据")
+	}
+	return nil
+}
+
+type Outcome struct {
+	FinalText string         `json:"finalText"`
+	ToolCalls []llm.ToolCall `json:"toolCalls"`
+	Env       *Env           `json:"-"` // trial 结束时的环境，用于判结果而不是判路径
+}
+
+type Grader struct {
+	Name  string
+	Grade func(ctx context.Context, task Task, out Outcome) (Grade, error)
+}
+
+type Task struct {
+	ID      string
+	Input   string
+	Setup   func(ctx context.Context) (*Env, error) // 每次 trial 构造一个干净环境
+	Graders []Grader
+	Suite   string // "capability" 或 "regression"
+}
+
+// 代码 grader：直接查最终状态
+var allAttendeesNotified = Grader{
+	Name: "all-attendees-notified",
+	Grade: func(_ context.Context, _ Task, out Outcome) (Grade, error) {
+		sent := map[string]bool{}
+		for _, m := range out.Env.Mailbox.Sent() {
+			for _, to := range m.To {
+				sent[to] = true
+			}
+		}
+		var missing []string
+		for _, a := range out.Env.Calendar.Event("weekly").Attendees {
+			if !sent[a] {
+				missing = append(missing, a)
+			}
+		}
+		if len(missing) == 0 {
+			return Grade{Reason: "全部参会人已通知", Verdict: Pass}, nil
+		}
+		return Grade{Reason: "漏通知：" + strings.Join(missing, "、"), Verdict: Fail}, nil
+	},
+}
+
+// 模型 grader：只判一个失败模式，必须先和人工标注对齐过
+func judge(name, prompt string, judgeModel llm.Model) Grader {
+	// Go 没有枚举类型，verdict 的取值要显式告诉 schema 推断器（同第 3 章 TriageSchema）。
+	// 推断失败是编程错误，和第 4 章 DefineTool 一样直接 panic
+	schema, err := jsonschema.For[Grade](&amp;jsonschema.ForOptions{
+		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+			reflect.TypeFor[Verdict](): {Type: "string", Enum: []any{"pass", "fail", "unknown"}},
+		},
+	})
+	if err != nil {
+		panic(fmt.Sprintf("judge %s 的输出 schema：%v", name, err))
+	}
+	return Grader{
+		Name: name,
+		Grade: func(ctx context.Context, task Task, out Outcome) (Grade, error) {
+			r, err := llm.CompleteStructured[Grade](ctx, judgeModel, schema, llm.StructuredRequest{
+				System: prompt,
+				User:   fmt.Sprintf("任务：%s\n\n最终回复：%s", task.Input, out.FinalText),
+			}, 0) // 0 取默认重试次数
+			if err != nil {
+				return Grade{}, fmt.Errorf("judge %s：%w", name, err)
+			}
+			return r.Value, nil
+		},
+	}
+}
+
+type Row struct {
+	ID     string
+	Suite  string
+	Trials []Verdict
+}
+
+type Report struct {
+	Rows     []Row
+	PassAtK  float64
+	PassHatK float64
+	Unknown  []string // 交给人看
+}
+
+func RunEval(ctx context.Context, tasks []Task, agent Agent, k int) (Report, error) {
+	if err := os.MkdirAll("eval/runs", 0o755); err != nil {
+		return Report{}, err
+	}
+	var rep Report
+	for _, task := range tasks {
+		row := Row{ID: task.ID, Suite: task.Suite}
+		for i := range k {
+			env, err := task.Setup(ctx) // 干净环境，避免 trial 之间互相污染
+			if err != nil {
+				return Report{}, fmt.Errorf("%s 第 %d 次准备环境：%w", task.ID, i, err)
+			}
+			out, err := agent.Run(ctx, task.Input, env)
+			if err != nil {
+				return Report{}, fmt.Errorf("%s 第 %d 次运行：%w", task.ID, i, err)
+			}
+			// 各 grader 并行打分；任何一个出错就取消其余的，整次评测报错
+			results := make([]Grade, len(task.Graders))
+			g, gctx := errgroup.WithContext(ctx)
+			for j, gr := range task.Graders {
+				g.Go(func() (err error) {
+					results[j], err = gr.Grade(gctx, task, out)
+					return err
+				})
+			}
+			if err := g.Wait(); err != nil {
+				return Report{}, fmt.Errorf("%s 第 %d 次打分：%w", task.ID, i, err)
+			}
+			row.Trials = append(row.Trials, combine(results))
+			transcript, err := json.MarshalIndent(map[string]any{"out": out, "results": results}, "", "  ")
+			if err != nil {
+				return Report{}, err
+			}
+			path := filepath.Join("eval/runs", fmt.Sprintf("%s.%d.json", task.ID, i))
+			if err := os.WriteFile(path, transcript, 0o644); err != nil {
+				return Report{}, err
+			}
+		}
+		rep.Rows = append(rep.Rows, row)
+	}
+
+	var atK, hatK int
+	for _, r := range rep.Rows {
+		if slices.Contains(r.Trials, Pass) {
+			atK++
+		}
+		if !slices.ContainsFunc(r.Trials, func(v Verdict) bool { return v != Pass }) {
+			hatK++
+		}
+		if slices.Contains(r.Trials, Unknown) {
+			rep.Unknown = append(rep.Unknown, r.ID)
+		}
+	}
+	rep.PassAtK = float64(atK) / float64(len(rep.Rows))
+	rep.PassHatK = float64(hatK) / float64(len(rep.Rows))
+	return rep, nil
+}
+
+// combine：有一个 fail 就是 fail；否则有一个 unknown 就是 unknown
+func combine(results []Grade) Verdict {
+	verdict := Pass
+	for _, r := range results {
+		switch r.Verdict {
+		case Fail:
+			return Fail
+		case Unknown:
+			verdict = Unknown
+		}
+	}
+	return verdict
+}
+</code></pre>
 
 <div class="callout tip"><b>把运行器接进 CI</b>
 <p>回归集进 CI：每次改提示词、改工具、换模型都跑，pass^k 低于阈值就挂掉。能力集不进门禁（它本来就该偏低），但每次跑完把分数记下来画趋势。LLM 相关的单元测试用"假模型"（脚本化的固定回复）跑，不打真实接口；真实模型的评测作为单独的、可手动或定时触发的任务。</p></div>

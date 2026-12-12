@@ -170,6 +170,53 @@ export const researchTool = {
   },
 };
 </code></pre>
+<pre data-title="subagent-tool.go：把子 agent 包装成一个工具"><code class="lang-go">
+package agent // 复用第 4 章的 DefineTool 与 RunAgent，在同一个包里
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+type researchArgs struct {
+	Question string `json:"question" jsonschema:"要回答的具体问题"`
+	Scope    string `json:"scope" jsonschema:"范围与排除项，例如“只看 2025 年以后的公开资料”"`
+}
+
+func (a researchArgs) Validate() error {
+	if a.Question == "" || a.Scope == "" {
+		return errors.New("question 和 scope 都不能为空")
+	}
+	return nil
+}
+
+// NewResearchTool：子 agent 对主 agent 来说只是一个普通工具，输入任务描述，输出压缩后的结论。
+// model 是子 agent 用的模型，可以和主 agent 不同（比如更便宜的）
+func NewResearchTool(model Model) Tool {
+	return DefineTool(ToolDef[researchArgs]{
+		Name: "research_delegate",
+		Description: "把一个独立的调研子任务交给助手执行。适合需要读大量资料、但只需要结论的任务。" +
+			"任务描述要写清：要回答的问题、范围边界、需要的输出格式。返回不超过 300 字的结论和出处列表。",
+		Mutates: false,
+		Run: func(ctx context.Context, a researchArgs, _ ToolContext) (string, error) {
+			// 全新的消息列表：子 agent 看不到主 agent 的历史，主 agent 也看不到子 agent 的中间过程。
+			// ctx 沿用主 agent 的：主 agent 被取消或超时，子 agent 也随之停下
+			messages := []Message{
+				{Role: RoleSystem, Content: SubagentPrompt},
+				{Role: RoleUser, Content: fmt.Sprintf("问题：%s\n范围：%s\n只返回结论与出处。", a.Question, a.Scope)},
+			}
+			result, err := RunAgent(ctx, model,
+				[]Tool{WebSearch, ReadPage}, // 只读工具：子 agent 不能产生副作用
+				messages, RunOptions{MaxSteps: 15})
+			if err != nil {
+				return "", fmt.Errorf("调研子 agent 失败：%w", err)
+			}
+			return truncate(result.Text, 2000), nil // 交回的内容有上限（按字符计），保护主 agent 的上下文
+		},
+	})
+}
+</code></pre>
 
 <div class="callout tip"><b>给子 agent 的工具做减法</b>
 <p>上面的子 agent 只拿到只读工具。这不只是安全考虑，也是在执行"读并行、写单线程"：任何写操作都只能由主 agent 发起。子 agent 的任务描述则要像给一个新同事派活一样具体——Anthropic 的经验是，模糊的任务描述会让多个子 agent 做重复的工作或漏掉关键部分。</p></div>
@@ -316,6 +363,72 @@ server.registerTool(
 
 await server.connect(new StdioServerTransport());
 </code></pre>
+<pre data-title="report-server.go（基于官方 Go SDK）"><code class="lang-go">
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// 输入输出用 struct 描述，SDK 据此推断 inputSchema / outputSchema；jsonschema 标签是字段描述。
+// 指针字段推断为 ["null","string"]，且没有 omitempty 所以仍是必填：对应 TS 版的 nullable()
+type ExportInput struct {
+	Month      string  `json:"month" jsonschema:"月份，如 2026-10"`
+	Department *string `json:"department" jsonschema:"部门名称；null 表示全部部门"`
+}
+
+type ExportOutput struct {
+	Path string `json:"path"`
+	Rows int    `json:"rows"`
+}
+
+func exportMonthly(ctx context.Context, _ *mcp.CallToolRequest, in ExportInput) (*mcp.CallToolResult, ExportOutput, error) {
+	out, err := exportReport(ctx, in.Month, in.Department) // 你的业务代码
+	if err != nil {
+		// 普通 error 会被 SDK 包成工具执行错误（isError: true），模型能看到并自己修正
+		return nil, ExportOutput{}, fmt.Errorf("导出 %s 月报失败：%w", in.Month, err)
+	}
+	dept := ""
+	if in.Department != nil {
+		dept = " " + *in.Department
+	}
+	return &amp;mcp.CallToolResult{
+		// 给模型读的：用语义化的文字，而不是内部 ID
+		Content: []mcp.Content{&amp;mcp.TextContent{
+			Text: fmt.Sprintf("已导出 %s%s 月报，共 %d 行：%s", in.Month, dept, out.Rows, out.Path),
+		}},
+	}, out, nil // 给程序解析的：SDK 把 out 填进 structuredContent，并按 outputSchema 校验
+}
+
+func main() {
+	server := mcp.NewServer(&amp;mcp.Implementation{Name: "monthly-report", Version: "1.0.0"}, nil)
+
+	// 从 struct 推断的 schema 不带格式约束，补上 pattern：模型在工具定义里就能看到格式。
+	// 参数不合 schema 时 SDK 在调用 handler 之前拒绝；较新的 SDK（如 v1.9）按工具执行错误返回
+	input, err := jsonschema.For[ExportInput](nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	input.Properties["month"].Pattern = `^\d{4}-\d{2}$`
+
+	mcp.AddTool(server, &amp;mcp.Tool{
+		// 带命名空间前缀：多个 server 的工具合在一起时不会撞名，模型也更容易区分
+		Name: "report_export_monthly",
+		Description: "导出指定月份的月报为 CSV。可按部门筛选；不传部门时导出全部部门。" +
+			"返回下载路径和行数。月份格式 YYYY-MM。",
+		InputSchema: input,
+	}, exportMonthly)
+
+	if err := server.Run(context.Background(), &amp;mcp.StdioTransport{}); err != nil {
+		log.Fatal(err)
+	}
+}
+</code></pre>
 
 <p>写 MCP 工具时，Anthropic《Writing effective tools for agents》（2025-09）的几条建议几乎可以直接当检查清单：</p>
 <ul>
@@ -342,6 +455,46 @@ for (const item of actionItems) {
   await createTicket({ title: item.slice(6), source: 'meeting-notes-1024' });
 }
 console.log(`已创建 ${actionItems.length} 个工单`); // 只有这一行回到模型
+</code></pre>
+<pre data-title="agent 生成并在沙箱中执行的代码（示意）"><code class="lang-go">
+// 工具以包的形式存在：./servers/docs、./servers/tickets …
+// agent 先列目录、按需读取需要的那几个定义，而不是一次加载全部
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"strings"
+
+	"sandbox/servers/docs"
+	"sandbox/servers/tickets"
+)
+
+func main() {
+	ctx := context.Background()
+	doc, err := docs.GetDocument(ctx, docs.GetDocumentInput{ID: "meeting-notes-1024"})
+	if err != nil {
+		log.Fatal(err) // 错误同样只以一行文字回到模型
+	}
+	// 过滤在代码里完成：几万字的纪要不必进模型上下文
+	var actionItems []string
+	for _, l := range strings.Split(doc.Text, "\n") {
+		if strings.HasPrefix(l, "- [ ]") {
+			actionItems = append(actionItems, l)
+		}
+	}
+	for _, item := range actionItems {
+		_, err := tickets.CreateTicket(ctx, tickets.CreateTicketInput{
+			Title:  strings.TrimSpace(strings.TrimPrefix(item, "- [ ]")),
+			Source: "meeting-notes-1024",
+		})
+		if err != nil {
+			log.Fatalf("创建工单失败（%s）：%v", item, err)
+		}
+	}
+	fmt.Printf("已创建 %d 个工单\n", len(actionItems)) // 只有这一行回到模型
+}
 </code></pre>
 
 <p>文中的示例把一次任务从约 150k token 降到约 2k token（节省 98.7%）。附带的好处还有：数据在代码里流转，敏感内容可以不进入模型上下文；写好的代码可以沉淀成可复用的 Skill。代价是你必须提供<strong>安全的沙箱</strong>，并做好资源限制和监控——让模型执行任意代码，是一个需要严肃对待的新攻击面。</p>

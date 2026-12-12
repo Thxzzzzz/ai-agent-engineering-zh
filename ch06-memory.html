@@ -98,6 +98,34 @@ importance = LLM 在写入时打的 1–10 分              // "刷牙"是 1，"
 relevance  = cos(记忆的 embedding, 查询的 embedding)
 // 三项先各自 min-max 归一化到 [0, 1]，原论文三个权重 α 都取 1
 </code></pre>
+<pre data-title="检索打分（Generative Agents）"><code class="lang-go">
+// score = α_recency · recency + α_importance · importance + α_relevance · relevance
+
+type Candidate struct {
+	LastAccessed time.Time // 上次被检索的时间
+	Importance   float64   // LLM 在写入时打的 1–10 分："刷牙"是 1，"分手"是 10
+	Embedding    []float64
+}
+
+func Scores(cands []Candidate, query []float64, now time.Time) []float64 {
+	n := len(cands)
+	recency, importance, relevance := make([]float64, n), make([]float64, n), make([]float64, n)
+	for i, c := range cands {
+		recency[i] = math.Pow(0.995, now.Sub(c.LastAccessed).Hours()) // 指数衰减
+		importance[i] = c.Importance
+		relevance[i] = cosine(c.Embedding, query)
+	}
+	// 三项先各自 min-max 归一化到 [0, 1]，原论文三个权重 α 都取 1
+	minMax(recency)
+	minMax(importance)
+	minMax(relevance)
+	out := make([]float64, n)
+	for i := range out {
+		out[i] = 1*recency[i] + 1*importance[i] + 1*relevance[i]
+	}
+	return out
+}
+</code></pre>
 <p>三项各有分工：<strong>相关性</strong>保证找到的和当前问题有关；<strong>重要性</strong>让"老板说预算要压缩"压过"中午吃了面"；<strong>近期性</strong>让最近发生和最近用过的事更容易浮上来。注意近期性是按"上次被<em>检索</em>"计时的——常被用到的记忆会一直保持新鲜，这和人类记忆的规律一致。</p>
 <p>动手调一调权重，感受三项是怎么相互制衡的：</p>
 
@@ -300,6 +328,41 @@ export function safeMemoryPath(requested: string): string {
   return full;
 }
 </code></pre>
+<pre data-title="memory-paths.go：文件型记忆的路径校验"><code class="lang-go">
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+)
+
+var memoryRoot = func() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "."
+	}
+	root, _ := filepath.Abs(filepath.Join(home, ".assistant", "memories"))
+	return root
+}()
+
+var memoriesPrefix = regexp.MustCompile(`^/?memories/?`)
+
+// 模型给出的任何路径都要先规范化，再确认仍在记忆根目录之内
+func SafeMemoryPath(requested string) (string, error) {
+	relative := memoriesPrefix.ReplaceAllString(requested, "")
+	if relative == "" {
+		return memoryRoot, nil
+	}
+	// IsLocal 是纯词法判断：非绝对路径、Clean 之后不含越出根目录的 ".."
+	if !filepath.IsLocal(relative) {
+		return "", fmt.Errorf("拒绝访问记忆目录之外的路径：%s", requested)
+	}
+	return filepath.Join(memoryRoot, relative), nil
+}
+
+// 真正读写时再用 Go 1.24 的 os.OpenRoot(memoryRoot) 拿到 *os.Root，
+// 经它打开文件：指向根目录之外的符号链接也会被拒绝，词法检查做不到这一点。
+</code></pre>
 
 <h2>8 · 用户档案：个人助理最重要的一份记忆</h2>
 <p>对于一个代你处理事务的助理，最有价值的记忆往往不是零散事实，而是一份<strong>精炼的用户档案（persona）</strong>：你是谁、怎么说话、底线在哪、什么情况必须先问你。它属于第四层"注入的上下文"——几乎每次起草都要整份放进系统提示，所以必须短、准、稳定。</p>
@@ -428,6 +491,101 @@ export class MemoryStore {
       );
     })();
   }
+}
+</code></pre>
+<pre data-title="memory-store.go：带来源与有效期的记忆表（database/sql）"><code class="lang-go">
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+)
+
+type Kind string
+
+const (
+	KindSemantic   Kind = "semantic"
+	KindEpisodic   Kind = "episodic"
+	KindProcedural Kind = "procedural"
+)
+
+type Memory struct {
+	ID           int64
+	Kind         Kind
+	Subject      string
+	Text         string
+	Importance   int    // 1–10，写入时由模型给出
+	SourceIDs    string // 来源消息 ID，逗号分隔
+	Author       string // "user" | "auto"；手写的不允许被自动流程覆盖
+	ValidFrom    string
+	ValidTo      sql.NullString
+	RecordedAt   string
+	LastAccessed string
+}
+
+var (
+	ErrMemoryNotFound = errors.New("记忆不存在")
+	ErrUserAuthored   = errors.New("自动流程不能覆盖用户手写的记忆，请改为生成修改提案")
+)
+
+const memoryCols = `id, kind, subject, text, importance, source_ids, author, valid_from, valid_to, recorded_at, last_accessed`
+
+type MemoryStore struct{ db *sql.DB }
+
+func scanMemory(row interface{ Scan(...any) error }) (Memory, error) {
+	var m Memory
+	err := row.Scan(&amp;m.ID, &amp;m.Kind, &amp;m.Subject, &amp;m.Text, &amp;m.Importance, &amp;m.SourceIDs,
+		&amp;m.Author, &amp;m.ValidFrom, &amp;m.ValidTo, &amp;m.RecordedAt, &amp;m.LastAccessed)
+	return m, err
+}
+
+// 只返回"现在仍然有效"的记忆；历史查询另写一个带时间点的方法
+func (s *MemoryStore) Current(ctx context.Context, subject string) ([]Memory, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+memoryCols+` FROM memories
+		WHERE subject = ? AND (valid_to IS NULL OR valid_to &gt; datetime('now'))`, subject)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Memory
+	for rows.Next() {
+		m, err := scanMemory(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// 冲突时失效旧事实而不是删除；手写记忆只能由用户本人改。
+// next 的 ID、RecordedAt、LastAccessed 由库生成，这里忽略。
+func (s *MemoryStore) Supersede(ctx context.Context, oldID int64, next Memory) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // Commit 之后再调用是空操作
+
+	old, err := scanMemory(tx.QueryRowContext(ctx, `SELECT `+memoryCols+` FROM memories WHERE id = ?`, oldID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("记忆 %d: %w", oldID, ErrMemoryNotFound)
+	} else if err != nil {
+		return err
+	}
+	if old.Author == "user" &amp;&amp; next.Author != "user" {
+		return fmt.Errorf("记忆 %d: %w", oldID, ErrUserAuthored)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE memories SET valid_to = ? WHERE id = ?`, next.ValidFrom, oldID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO memories (kind, subject, text, importance, source_ids, author, valid_from, valid_to, recorded_at, last_accessed)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, datetime('now'), datetime('now'))`,
+		next.Kind, next.Subject, next.Text, next.Importance, next.SourceIDs, next.Author, next.ValidFrom); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 </code></pre>
 

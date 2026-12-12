@@ -199,6 +199,68 @@ export interface Executor {
   cancel(handle: string): Promise&lt;void&gt;;
 }
 </code></pre>
+<pre data-title="plugins/types.go"><code class="lang-go">
+// Package plugins 只放内核与执行方插件之间的接口。Go 的 plugin 包限制太多，
+// 插件通常是编译期注册的实现，或一个把子进程 / HTTP 服务适配成 Executor 的薄层。
+package plugins
+
+import (
+	"context"
+	"time"
+)
+
+type TaskSpec struct {
+	Title         string      `json:"title"`
+	Goal          string      `json:"goal"`
+	Scope         []string    `json:"scope"`
+	Acceptance    []string    `json:"acceptance"`    // 验收点：交付时逐条对照
+	OpenQuestions []string    `json:"openQuestions"` // 非空时不允许派发（先问再派）
+	References    []Reference `json:"references"`
+}
+
+type Reference struct {
+	MessageID string `json:"messageId"`
+	Link      string `json:"link,omitempty"` // 没有跳转链接时为空
+}
+
+type DispatchState string
+
+const (
+	StateQueued       DispatchState = "queued"
+	StateRunning      DispatchState = "running"
+	StateWaitingInput DispatchState = "waiting_input"
+	StateDone         DispatchState = "done"
+	StateFailed       DispatchState = "failed"
+	StateCancelled    DispatchState = "cancelled"
+	StateUnknown      DispatchState = "unknown"
+)
+
+type DispatchStatus struct {
+	State     DispatchState `json:"state"`
+	Summary   string        `json:"summary,omitempty"`
+	Artifacts []Artifact    `json:"artifacts"`          // 交付物：链接、PR、文档
+	Question  string        `json:"question,omitempty"` // 执行方在等答复时的问题
+	CheckedAt time.Time     `json:"checkedAt"`
+}
+
+type Artifact struct {
+	Kind string `json:"kind"` // "link" 或 "file"
+	URL  string `json:"url"`
+}
+
+type DispatchOptions struct {
+	IdempotencyKey string // 同一个键重复派发只算一次
+}
+
+// Executor 的每个方法都带 ctx：派发和回读都是跨进程 / 跨网络的调用，要能超时和取消
+type Executor interface {
+	ID() string
+	CanHandle(spec TaskSpec) bool
+	Dispatch(ctx context.Context, spec TaskSpec, opts DispatchOptions) (handle string, err error)
+	Status(ctx context.Context, handle string) (DispatchStatus, error) // 回读真实状态，不信"我做完了"的自述
+	Cancel(ctx context.Context, handle string) error
+}
+</code></pre>
 
 <p>几个要点：</p>
 <ul>

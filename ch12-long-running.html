@@ -224,6 +224,79 @@ export async function runCodingAgent(opts: { worktree: string; prompt: string; r
   };
 }
 </code></pre>
+<pre data-title="run-coding-agent.go"><code class="lang-go">
+package orchestrator
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+)
+
+// 让编码 agent 在指定 worktree 里工作，并要求它用固定结构汇报结果
+var reportSchema = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"status":    map[string]any{"type": "string", "enum": []string{"done", "blocked", "needs_input"}},
+		"summary":   map[string]any{"type": "string"},
+		"questions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+	},
+	"required":             []string{"status", "summary", "questions"},
+	"additionalProperties": false,
+}
+
+type Report struct {
+	Status    string   `json:"status"`
+	Summary   string   `json:"summary"`
+	Questions []string `json:"questions"`
+}
+
+type RunOptions struct {
+	Worktree string
+	Prompt   string
+	Resume   string // 空串表示开新会话
+}
+
+type RunResult struct {
+	SessionID string  `json:"session_id"`        // 存下来：之后续跑、交接都靠它
+	CostUSD   float64 `json:"total_cost_usd"`    // 记账，第 14 章的预算控制用
+	Report    Report  `json:"structured_output"` // agent 的自述，仅供参考，见第 8 节
+}
+
+// RunCodingAgent 的超时与取消走 ctx：ctx 结束时子进程会被杀掉
+func RunCodingAgent(ctx context.Context, opts RunOptions) (RunResult, error) {
+	schema, err := json.Marshal(reportSchema)
+	if err != nil {
+		return RunResult{}, err
+	}
+	args := []string{
+		"-p", opts.Prompt,
+		"--output-format", "json",
+		"--json-schema", string(schema),
+		"--permission-mode", "acceptEdits",
+		"--allowedTools", "Read,Edit,Write,Bash(bun test:*),Bash(git:*)",
+	}
+	if opts.Resume != "" {
+		args = append(args, "--resume", opts.Resume)
+	}
+
+	cmd := exec.CommandContext(ctx, "claude", args...)
+	cmd.Dir = opts.Worktree
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &amp;stdout, &amp;stderr
+	if err := cmd.Run(); err != nil {
+		return RunResult{}, fmt.Errorf("编码 agent 异常退出（%w）：%s", err, stderr.String())
+	}
+
+	var out RunResult
+	if err := json.Unmarshal(stdout.Bytes(), &amp;out); err != nil {
+		return RunResult{}, fmt.Errorf("解析编码 agent 输出：%w", err)
+	}
+	return out, nil
+}
+</code></pre>
 
 <div class="callout warn"><b>权限要按任务收紧</b>
 <p>无人值守运行时，没人能在终端里点"允许"。正确的做法不是一把打开所有权限，而是只放行这个任务需要的工具（如只允许跑测试和 git），其余一律拒绝；真正有风险的动作（推主干、删分支、对外发消息）留给你的编排器在审批后执行。</p></div>
@@ -280,6 +353,60 @@ if (dirty || unpushed) {
 }
 process.exit(0);
 </code></pre>
+<pre data-title="stop-guard.go（Claude Code 的 Stop hook）"><code class="lang-go">
+// stop-guard：编译成可执行文件后，把 .claude/settings.json 里的 command 换成它的路径
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+)
+
+type hookInput struct {
+	StopHookActive bool   `json:"stop_hook_active"`
+	Cwd            string `json:"cwd"`
+}
+
+func main() {
+	// 从 stdin 读取 hook 输入；输出 {"decision":"block","reason":…} 让 agent 继续工作
+	var input hookInput
+	if err := json.NewDecoder(os.Stdin).Decode(&amp;input); err != nil {
+		os.Exit(0) // 读不懂输入时放行：守卫自身出错不应卡住 agent
+	}
+
+	// 防死循环：如果这次停止本身就是被 Stop hook 拦下后的继续，就放行
+	if input.StopHookActive {
+		os.Exit(0)
+	}
+
+	git := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = input.Cwd
+		out, _ := cmd.Output() // 有意忽略错误：命令失败时输出为空，按"没有问题"处理
+		return strings.TrimSpace(string(out))
+	}
+
+	dirty := git("status", "--porcelain")
+	unpushed := git("log", "--oneline", "@{u}..HEAD") // 无上游分支时为空，这里按"无未推送"处理
+
+	if dirty != "" || unpushed != "" {
+		lines := []string{"停下前请处理："}
+		if dirty != "" {
+			lines = append(lines, "有未提交的改动：\n"+dirty)
+		}
+		if unpushed != "" {
+			lines = append(lines, "有未推送的提交：\n"+unpushed)
+		}
+		lines = append(lines, "如果这些改动是有意不提交的，在回复里说明原因后再停下。")
+		out, _ := json.Marshal(map[string]string{"decision": "block", "reason": strings.Join(lines, "\n")})
+		fmt.Println(string(out))
+	}
+	os.Exit(0) // 退出码 0 + decision JSON 才是阻断；exit 1 什么也拦不住
+}
+</code></pre>
 <pre data-title=".claude/settings.json"><code class="lang-json">
 {
   "hooks": {
@@ -328,6 +455,83 @@ export function readProgress(worktree: string, branch: string) {
       : checks.every((c) => c.conclusion === 'SUCCESS') ? 'passed' : 'running',
     reviewDecision: pr?.reviewDecision ?? null, // 例如 CHANGES_REQUESTED
   };
+}
+</code></pre>
+<pre data-title="read-progress.go：从 git 与 GitHub 读客观进度"><code class="lang-go">
+package orchestrator
+
+import (
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"strings"
+)
+
+type CIState string
+
+const (
+	CINone    CIState = "none"
+	CIFailed  CIState = "failed"
+	CIPassed  CIState = "passed"
+	CIRunning CIState = "running"
+)
+
+type Progress struct {
+	Head           string
+	Dirty          bool
+	PRURL          string // 空串表示还没有 PR
+	CI             CIState
+	ReviewDecision string // 例如 CHANGES_REQUESTED；没有 PR 或没有评审时为空
+}
+
+func sh(cwd, name string, args ...string) (string, error) {
+	cmd := exec.Command(name, args...)
+	cmd.Dir = cwd
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+func ReadProgress(worktree, branch string) (Progress, error) {
+	head, err := sh(worktree, "git", "rev-parse", "--short", "HEAD")
+	if err != nil {
+		return Progress{}, fmt.Errorf("读取 HEAD：%w", err)
+	}
+	status, err := sh(worktree, "git", "status", "--porcelain")
+	if err != nil {
+		return Progress{}, fmt.Errorf("读取工作区状态：%w", err)
+	}
+	p := Progress{Head: head, Dirty: status != "", CI: CINone}
+
+	// 分支还没有 PR 时 gh 以非 0 退出，按"没有 PR"处理（网络、登录失败也会落到这里，真实项目应区分）
+	prJSON, err := sh(worktree, "gh", "pr", "view", branch, "--json", "url,state,reviewDecision,statusCheckRollup")
+	if err != nil || prJSON == "" {
+		return p, nil
+	}
+	var pr struct {
+		URL               string `json:"url"`
+		ReviewDecision    string `json:"reviewDecision"`
+		StatusCheckRollup []struct {
+			Conclusion string `json:"conclusion"` // 还在跑的检查是 null，解码成空串
+		} `json:"statusCheckRollup"`
+	}
+	if err := json.Unmarshal([]byte(prJSON), &amp;pr); err != nil {
+		return Progress{}, fmt.Errorf("解析 PR 信息：%w", err)
+	}
+	p.PRURL, p.ReviewDecision = pr.URL, pr.ReviewDecision
+
+	if checks := pr.StatusCheckRollup; len(checks) &gt; 0 {
+		p.CI = CIPassed
+		for _, c := range checks {
+			if c.Conclusion == "FAILURE" {
+				p.CI = CIFailed // 有任何一个失败就是失败，优先于"还在跑"
+				break
+			}
+			if c.Conclusion != "SUCCESS" {
+				p.CI = CIRunning
+			}
+		}
+	}
+	return p, nil
 }
 </code></pre>
 <p>有了这些客观信号，"完成"就可以被定义成可检查的条件：<strong>有 PR、没有未提交改动、CI 全绿、没有待处理的评审意见、验收点逐条对照过</strong>。只有满足条件，编排器才去通知人；不满足，就把具体差距（哪个检查失败了、评审意见原文）回传给 agent 继续做。</p>
@@ -438,6 +642,35 @@ ${recentEvents.join('\n')}
 1. 运行 git status 和 git log -5，核对上面的状态，并检查是否有未提交的改动。
 2. 如有未提交的改动，先判断它们是否属于本任务，再决定提交还是询问。
 `;
+</code></pre>
+<pre data-title="交接提示的骨架"><code class="lang-go">
+// 用 text/template 渲染（不做 HTML 转义）；or 取第一个非空值，inc 让验收点从 1 开始编号
+var handoffPrompt = template.Must(template.New("handoff").
+	Funcs(template.FuncMap{"inc": func(i int) int { return i + 1 }}).
+	Parse(`
+你将接手一个进行到一半的开发任务。
+## 原始需求
+{{.Task.Requirement}}
+## 验收点
+{{range $i, $a := .Task.Acceptance}}{{inc $i}}. {{$a}}
+{{end}}## 当前状态（由编排器从 git / CI 读取，不是上一个 agent 的自述）
+分支：{{.Progress.Branch}}，最新提交：{{.Progress.Head}}，PR：{{or .Progress.PRURL "尚未创建"}}，CI：{{.Progress.CI}}
+## 最近发生的事
+{{range .RecentEvents}}{{.}}
+{{end}}## 开始前请先
+1. 运行 git status 和 git log -5，核对上面的状态，并检查是否有未提交的改动。
+2. 如有未提交的改动，先判断它们是否属于本任务，再决定提交还是询问。
+`))
+
+func renderHandoff(task Task, progress Progress, recentEvents []string) (string, error) {
+	var b strings.Builder
+	err := handoffPrompt.Execute(&amp;b, struct {
+		Task         Task
+		Progress     Progress
+		RecentEvents []string
+	}{task, progress, recentEvents})
+	return b.String(), err
+}
 </code></pre>
 <p>一个稳妥的细节：<strong>确认新 agent 已经成功启动并收到了交接提示之后</strong>，再关闭旧的那个、更新任务记录。顺序反过来，一旦新 agent 启动失败，任务就无人负责了。</p>
 

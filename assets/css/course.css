@@ -249,6 +249,16 @@ pre:hover .copy-btn { opacity: 1; }
 .tok-t { color: #82aaff; }
 .tok-p { color: #89ddff; }
 
+/* TypeScript / Go 双版本切换 */
+.code-langs { margin: 16px 0; }
+.code-langs > pre { margin-top: 0; }
+.lang-switch { display: flex; gap: 4px; margin-bottom: 6px; }
+.lang-switch button {
+  appearance: none; font: 12.5px var(--font); padding: 3px 12px; border-radius: 99px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+}
+.lang-switch button[aria-pressed="true"] { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 600; }
+
 /* 卡片网格 */
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; margin: 18px 0; }
 .card {
@@ -429,7 +439,7 @@ details[open] summary { margin-bottom: 8px; }
 
   /* 代码、表格、图贴满屏宽，多出约 32px 可用宽度 */
   /* 只对正文直属的块贴边；嵌在提示框、组件、折叠块里的保持原样 */
-  article > pre, article > .table-wrap, article > figure > .diagram, article > .tabs > .tab-panel > pre { margin-left: -16px; margin-right: -16px; border-radius: 0; }
+  article > pre, article > .code-langs > pre, article > .table-wrap, article > figure > .diagram, article > .tabs > .tab-panel > pre { margin-left: -16px; margin-right: -16px; border-radius: 0; }
   article > .table-wrap, article > figure > .diagram { border-left: 0; border-right: 0; box-shadow: none; }
   pre { font-size: 12.5px; padding: 14px 16px; }
   pre[data-title]::before { padding: 6px 16px; }
@@ -452,7 +462,7 @@ details[open] summary { margin-bottom: 8px; }
   .copy-btn { opacity: 1; }
 }
 @media (pointer: coarse) {
-  .btn.small { padding: 6px 12px; }
+  .btn.small, .lang-switch button { padding: 6px 14px; }
   .anim-dots { gap: 2px; }
   .anim-dots i { width: 22px; height: 22px; background: none; position: relative; }
   .anim-dots i::after { content: ""; position: absolute; inset: 7px; border-radius: 50%; background: var(--border); }

@@ -86,6 +86,72 @@ export const Triage = z.object({
 });
 export type Triage = z.infer&lt;typeof Triage&gt;;
 </code></pre>
+<pre data-title="schemas/triage.go：邮件分诊的输出 schema"><code class="lang-go">
+package schemas
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+)
+
+type TaskItem struct {
+	Title   string  `json:"title" jsonschema:"一句话的待办，动词开头"`
+	Owner   *string `json:"owner" jsonschema:"负责人姓名；邮件里没说时为 null"`
+	DueDate *string `json:"due_date" jsonschema:"YYYY-MM-DD；没有明确期限时为 null"`
+}
+
+type Urgency string
+
+const (
+	UrgencyLow    Urgency = "low"
+	UrgencyNormal Urgency = "normal"
+	UrgencyHigh   Urgency = "high"
+)
+
+type Triage struct {
+	Summary    string     `json:"summary" jsonschema:"不超过 50 字的摘要"`
+	Urgency    Urgency    `json:"urgency"`
+	NeedsReply bool       `json:"needs_reply" jsonschema:"对方是否在等我答复"`
+	Tasks      []TaskItem `json:"tasks"`
+	Evidence   []string   `json:"evidence" jsonschema:"支持判断的原文引用编号，如 m1、m3"`
+}
+
+// TriageSchema 从结构体推断 JSON Schema，类型和 schema 同出一处：没有 omitempty 的字段都必填，
+// 对象带 additionalProperties:false，指针字段转成 ["null","string"]，正好符合上面的交集。
+// 切片会被推断成可为 null 的数组：Go 里 nil 切片和空切片用法相同，不影响使用。
+// Go 没有枚举类型，枚举值要显式告诉推断器。
+func TriageSchema() (*jsonschema.Schema, error) {
+	return jsonschema.For[Triage](&amp;jsonschema.ForOptions{
+		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+			reflect.TypeFor[Urgency](): {Type: "string", Enum: []any{"low", "normal", "high"}},
+		},
+	})
+}
+
+// Validate 补上 encoding/json 不做的检查（枚举取值）和 schema 表达不了的语义规则（日期格式）。
+// 错误信息写给模型看：指明字段路径、错在哪、合法值是什么。
+func (t Triage) Validate() error {
+	var errs []error
+	switch t.Urgency {
+	case UrgencyLow, UrgencyNormal, UrgencyHigh:
+	default:
+		errs = append(errs, fmt.Errorf(`urgency：应为 "low" | "normal" | "high"，收到 %q`, t.Urgency))
+	}
+	for i, task := range t.Tasks {
+		if task.DueDate == nil {
+			continue
+		}
+		if _, err := time.Parse(time.DateOnly, *task.DueDate); err != nil {
+			errs = append(errs, fmt.Errorf("tasks[%d].due_date：应为 YYYY-MM-DD，收到 %q", i, *task.DueDate))
+		}
+	}
+	return errors.Join(errs...)
+}
+</code></pre>
 
 <div class="callout warn"><b>"全部必填"会不会让模型乱填？</b>
 <p>会，如果你不给它一个合法的"没有"。<code>owner</code> 设成必填的 string，邮件里没提负责人时模型就会编一个名字。设成 <code>string | null</code> 并在描述里写明"没说时为 null"，模型就有了诚实表达"不知道"的出口。这也是为什么评测里建议给 LLM 判官一个"Unknown"选项（第 13 章）。</p></div>
@@ -187,6 +253,123 @@ export async function completeStructured&lt;S extends z.ZodType&gt;(
   throw new StructuredOutputError(`${maxAttempts} 次尝试后仍未得到合法结果`, maxAttempts, lastCall);
 }
 </code></pre>
+<pre data-title="llm/structured.go：可移植的结构化输出（接口定义见第 4 章）"><code class="lang-go">
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/google/jsonschema-go/jsonschema"
+)
+
+const emitTool = "emit_result"
+
+// Validator 由输出类型实现，做 JSON 解码之外的校验（枚举、格式、引用编号是否存在）。
+type Validator interface{ Validate() error }
+
+type StructuredOutputError struct {
+	Msg      string
+	Attempts int
+	LastCall *ToolCall
+}
+
+func (e *StructuredOutputError) Error() string { return e.Msg }
+
+type StructuredRequest struct{ System, User string }
+
+type StructuredResult[T any] struct {
+	Value    T
+	Attempts int
+	Usage    Usage
+}
+
+// CompleteStructured 的取消与超时走 ctx；maxAttempts &lt;= 0 时取默认值 2。
+func CompleteStructured[T Validator](
+	ctx context.Context, model Model, schema *jsonschema.Schema, req StructuredRequest, maxAttempts int,
+) (StructuredResult[T], error) {
+	var zero StructuredResult[T]
+	inputSchema, err := toMap(schema)
+	if err != nil {
+		return zero, fmt.Errorf("转换输出 schema：%w", err)
+	}
+	tools := []ToolSpec{{Name: emitTool, Description: "提交最终结果。必须且只能调用一次。", InputSchema: inputSchema}}
+	messages := []Message{
+		{Role: RoleSystem, Content: req.System + "\n\n必须且只能通过调用 " + emitTool + " 工具提交结果，不要输出其他文字。"},
+		{Role: RoleUser, Content: req.User},
+	}
+	if maxAttempts &lt;= 0 {
+		maxAttempts = 2
+	}
+	var usage Usage
+	var lastCall *ToolCall
+
+	for attempt := 1; attempt &lt;= maxAttempts; attempt++ {
+		res, err := model.Generate(ctx, GenerateRequest{Messages: messages, Tools: tools})
+		if err != nil {
+			return zero, fmt.Errorf("第 %d 次请求模型：%w", attempt, err)
+		}
+		usage = usage.Add(res.Usage)
+
+		// 拒答与截断不是"格式错误"，重试通常没用，直接上报
+		switch res.StopReason {
+		case StopRefusal:
+			return zero, &amp;StructuredOutputError{Msg: "模型拒绝回答", Attempts: attempt}
+		case StopMaxTokens:
+			return zero, &amp;StructuredOutputError{Msg: "输出被截断，调大 max_tokens 或缩小输出", Attempts: attempt}
+		}
+
+		messages = append(messages, Message{Role: RoleAssistant, Content: res.Content, ToolCalls: res.ToolCalls})
+		var call *ToolCall
+		for i := range res.ToolCalls {
+			if res.ToolCalls[i].Name == emitTool {
+				call = &amp;res.ToolCalls[i]
+				break
+			}
+		}
+		if call == nil {
+			messages = append(messages, Message{Role: RoleUser, Content: "你没有调用 " + emitTool + "。请调用它提交结果。"})
+			continue
+		}
+		lastCall = call
+		value, err := decodeStrict[T](call.Args)
+		if err == nil {
+			return StructuredResult[T]{Value: value, Attempts: attempt, Usage: usage}, nil
+		}
+		messages = append(messages, Message{
+			Role:       RoleTool,
+			ToolCallID: call.ID,
+			IsError:    true,
+			Content:    "参数校验失败，请修正后重新调用 " + emitTool + "：\n" + err.Error(),
+		})
+	}
+	return zero, &amp;StructuredOutputError{
+		Msg: fmt.Sprintf("%d 次尝试后仍未得到合法结果", maxAttempts), Attempts: maxAttempts, LastCall: lastCall,
+	}
+}
+
+// decodeStrict 相当于 Zod 的 safeParse：多余字段、类型不符由解码器拒绝，其余交给 Validate。
+func decodeStrict[T Validator](raw json.RawMessage) (T, error) {
+	var v T
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&amp;v); err != nil {
+		return v, err
+	}
+	return v, v.Validate()
+}
+
+func toMap(s *jsonschema.Schema) (map[string]any, error) {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	return m, json.Unmarshal(b, &amp;m)
+}
+</code></pre>
 
 <p>几个容易忽略的细节：</p>
 <ul>
@@ -256,6 +439,29 @@ export const calendarEventsSearch = {
     },
   },
 };
+</code></pre>
+<pre data-title="一个按原则设计的工具定义"><code class="lang-go">
+// InputSchema 是 map：encoding/json 序列化 map 时按键排序，每次发出的字节都一样（第 2 章的缓存要求）。
+var calendarEventsSearch = ToolSpec{
+	Name: "calendar_events_search",
+	Description: "按时间范围和关键词搜索当前用户日历中的会议。返回会议标题、时间、参会人姓名。" +
+		"相对日期（如\"下周三\"）请先调用 calendar_resolve_date 转成具体日期。结果最多 20 条，超出时用 page 翻页。",
+	InputSchema: map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required":             []string{"start_date", "end_date", "keyword", "page", "response_format"},
+		"properties": map[string]any{
+			"start_date": map[string]any{"type": "string", "description": "YYYY-MM-DD，含当天"},
+			"end_date":   map[string]any{"type": "string", "description": "YYYY-MM-DD，含当天"},
+			"keyword":    map[string]any{"type": []string{"string", "null"}, "description": "标题关键词；不限时为 null"},
+			"page":       map[string]any{"type": "integer", "description": "从 1 开始"},
+			"response_format": map[string]any{
+				"type": "string", "enum": []string{"concise", "detailed"},
+				"description": "concise 只返回标题、时间与 event_id",
+			},
+		},
+	},
+}
 </code></pre>
 
 <h3>防呆设计（poka-yoke）</h3>

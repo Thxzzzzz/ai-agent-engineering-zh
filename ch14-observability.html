@@ -154,6 +154,45 @@ export async function invokeAgent(goal: string) {
   });
 }
 </code></pre>
+<pre data-title="用 OTel API 给 agent 打点（示意）"><code class="lang-go">
+package agent
+
+import (
+	"context"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+)
+
+var tracer = otel.Tracer("schedule-agent")
+
+func InvokeAgent(ctx context.Context, goal string) (LoopResult, error) {
+	// Go 没有隐式的"当前 span"：Start 返回带着新 span 的 ctx，子 span 靠把它传下去挂上来
+	ctx, span := tracer.Start(ctx, "invoke_agent 日程助手",
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(
+			attribute.String("gen_ai.operation.name", "invoke_agent"),
+			attribute.String("gen_ai.agent.name", "日程助手"),
+			attribute.String("gen_ai.provider.name", provider),
+			attribute.String("gen_ai.request.model", model),
+		))
+	defer span.End()
+
+	result, err := runLoop(ctx, goal) // 里面的每次 chat / execute_tool 用这个 ctx 各开子 span
+	if err != nil {
+		span.RecordError(err)                    // 只记异常事件，不改状态
+		span.SetStatus(codes.Error, err.Error()) // 所以还要显式标记失败
+		return LoopResult{}, err
+	}
+	span.SetAttributes(
+		attribute.Int("gen_ai.usage.input_tokens", result.Usage.InputTokens), // 按约定包含命中缓存的部分
+		attribute.Int("gen_ai.usage.output_tokens", result.Usage.OutputTokens),
+	)
+	return result, nil
+}
+</code></pre>
 
 <h2>4 · 最低成本方案：本地 JSONL 调用记录</h2>
 <p>单机运行的个人 agent、早期项目，不一定需要一整套追踪后端。一个非常实用的起点是：<strong>每次模型调用结束时，往本地文件追加一行 JSON</strong>。它零依赖、不出机器、能用 <code>grep</code> 和 <code>jq</code> 查，判错时直接打开就能看到模型拿到了什么、回了什么。</p>
@@ -214,6 +253,154 @@ export class JsonlTracer {
       }
     }
   }
+}
+</code></pre>
+<pre data-title="trace/jsonl.go：按天追加，过期压缩与清理"><code class="lang-go">
+package trace
+
+import (
+	"compress/gzip"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type CallRecord struct {
+	At        time.Time       `json:"at"`
+	Prompt    *string         `json:"prompt"` // 提示词名@版本，如 "triage@3"；nil 表示没有
+	Model     string          `json:"model"`
+	Reasoning *string         `json:"reasoning"`
+	Ms        int64           `json:"ms"`
+	Attempts  int             `json:"attempts"`
+	Usage     RecordUsage     `json:"usage"`
+	System    string          `json:"system"`
+	Input     string          `json:"input"`
+	Output    json.RawMessage `json:"output"` // 结构化结果或回答，原样保存
+	Tools     []ToolRecord    `json:"tools,omitempty"`
+	Error     string          `json:"error,omitempty"`
+}
+
+type RecordUsage struct {
+	Input      int `json:"input"`
+	Output     int `json:"output"`
+	CacheRead  int `json:"cacheRead"`
+	CacheWrite int `json:"cacheWrite"`
+}
+
+type ToolRecord struct {
+	Name   string          `json:"name"`
+	Args   json.RawMessage `json:"args"`
+	Result string          `json:"result"`
+}
+
+const maxField = 4000
+
+// clip 按字符（rune）计数和截断，不会切出半个汉字
+func clip(s string) string {
+	r := []rune(s)
+	if len(r) &lt;= maxField {
+		return s
+	}
+	return fmt.Sprintf("%s…[截断 %d 字]", string(r[:maxField]), len(r)-maxField)
+}
+
+type JSONLTracer struct {
+	Dir      string
+	KeepDays int // 如 14
+}
+
+// Record 不返回错误：记录失败绝不能让业务失败
+func (t *JSONLTracer) Record(r CallRecord) {
+	tools := make([]ToolRecord, len(r.Tools)) // 复制一份再截断，不改调用方的切片
+	for i, tr := range r.Tools {
+		tr.Result = clip(tr.Result)
+		tools[i] = tr
+	}
+	r.Tools = tools
+	line, err := json.Marshal(r)
+	if err == nil {
+		err = appendLine(filepath.Join(t.Dir, r.At.Format(time.DateOnly)+".jsonl"), append(line, '\n'))
+	}
+	if err != nil {
+		slog.Warn("调用记录写入失败（不影响本次调用）", "err", err)
+	}
+}
+
+// appendLine 用 O_APPEND 一次写入整行：多个进程同时追加时，每行都落在文件末尾，不会互相覆盖
+func appendLine(path string, line []byte) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(line)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// Housekeep 每天第一次写之前调用：前天及更早的压缩，超过保留期的删除。
+// today 和文件名一样是 YYYY-MM-DD，两边按同一时区解析，相减就是整天数
+func (t *JSONLTracer) Housekeep(today string) error {
+	now, err := time.Parse(time.DateOnly, today)
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(t.Dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if len(name) &lt; 10 {
+			continue
+		}
+		day, err := time.Parse(time.DateOnly, name[:10])
+		if err != nil {
+			continue // 不是按日期命名的文件，不碰
+		}
+		age := int(now.Sub(day).Hours() / 24)
+		path := filepath.Join(t.Dir, name)
+		switch {
+		case age &gt; t.KeepDays:
+			err = os.Remove(path)
+		case age &gt;= 2 &amp;&amp; strings.HasSuffix(name, ".jsonl"):
+			err = gzipAndRemove(path)
+		}
+		if err != nil {
+			return fmt.Errorf("整理 %s：%w", name, err)
+		}
+	}
+	return nil
+}
+
+func gzipAndRemove(path string) error {
+	src, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(path+".gz", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	zw := gzip.NewWriter(dst)
+	_, err = io.Copy(zw, src)
+	if cerr := zw.Close(); err == nil {
+		err = cerr
+	}
+	if cerr := dst.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err // 压缩失败时保留原文件
+	}
+	return os.Remove(path)
 }
 </code></pre>
 

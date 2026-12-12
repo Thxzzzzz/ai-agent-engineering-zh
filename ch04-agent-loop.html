@@ -81,6 +81,88 @@ export interface Model {
   }&gt;;
 }
 </code></pre>
+<pre data-title="agent/types.go"><code class="lang-go">
+package agent
+
+import (
+	"context"
+	"encoding/json"
+)
+
+// ToolCall 是模型请求的一次工具调用。Args 在校验之前不可信：
+// 保持为原始 JSON（json.RawMessage），类型上就逼你先解码、校验再使用。
+type ToolCall struct {
+	ID   string          `json:"id"`
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args"`
+}
+
+type Role string
+
+const (
+	RoleSystem    Role = "system"
+	RoleUser      Role = "user"
+	RoleAssistant Role = "assistant"
+	RoleTool      Role = "tool"
+)
+
+// Message 用一个 struct 表示四种消息；ToolCalls 只用于 assistant，ToolCallID/IsError 只用于 tool。
+type Message struct {
+	Role       Role       `json:"role"`
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"toolCalls,omitempty"`
+	ToolCallID string     `json:"toolCallId,omitempty"`
+	IsError    bool       `json:"isError,omitempty"`
+}
+
+type ToolSpec struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+type Usage struct {
+	InputTokens       int `json:"inputTokens"`
+	OutputTokens      int `json:"outputTokens"`
+	CachedInputTokens int `json:"cachedInputTokens"`
+}
+
+// Add 逐项相加，用于在 loop 里累计整个任务的用量。
+func (u Usage) Add(o Usage) Usage {
+	return Usage{
+		InputTokens:       u.InputTokens + o.InputTokens,
+		OutputTokens:      u.OutputTokens + o.OutputTokens,
+		CachedInputTokens: u.CachedInputTokens + o.CachedInputTokens,
+	}
+}
+
+// StopReason 区分四种结束：正常结束、要调用工具、被截断、拒答。后两种需要单独处理。
+type StopReason string
+
+const (
+	StopEnd       StopReason = "end"
+	StopToolUse   StopReason = "tool_use"
+	StopMaxTokens StopReason = "max_tokens"
+	StopRefusal   StopReason = "refusal"
+)
+
+type GenerateRequest struct {
+	Messages []Message
+	Tools    []ToolSpec
+}
+
+type GenerateResult struct {
+	Content    string
+	ToolCalls  []ToolCall
+	Usage      Usage
+	StopReason StopReason
+}
+
+// Model 是模型层的最小契约；取消与超时走 ctx（对应 TS 版的 signal）。
+type Model interface {
+	Generate(ctx context.Context, req GenerateRequest) (GenerateResult, error)
+}
+</code></pre>
 <ul>
   <li><code>ToolCall.args</code> 是 <code>unknown</code>：模型给的东西在校验之前不可信，类型上就要逼你先校验。</li>
   <li><code>tool</code> 消息靠 <code>toolCallId</code> 对应到某次调用；<code>isError</code> 告诉模型"这次没成功"。</li>
@@ -155,6 +237,84 @@ export function defineTool&lt;S extends z.ZodType&gt;(def: {
 }): Tool&lt;S&gt; {
   const { $schema: _ignored, ...inputSchema } = z.toJSONSchema(def.schema) as Record&lt;string, unknown&gt;;
   return { spec: { name: def.name, description: def.description, inputSchema }, schema: def.schema, mutates: def.mutates, run: def.run };
+}
+</code></pre>
+<pre data-title="agent/tool.go"><code class="lang-go">
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/google/jsonschema-go/jsonschema"
+)
+
+// ToolContext 只放幂等键；用户取消与单工具超时合并在 ctx 里传给 Run。
+type ToolContext struct {
+	IdempotencyKey string // 有副作用的工具必须把它传给下游服务
+}
+
+// Tool 是擦除了参数类型的工具。校验（Parse）与执行（Run）分成两步，
+// loop 才能把"参数不合法"和"执行失败"作为两类错误分别回灌。
+type Tool struct {
+	Spec    ToolSpec
+	Mutates bool // 发信、改日程、建任务等会改变外部世界的工具
+	Parse   func(raw json.RawMessage) (any, error)
+	Run     func(ctx context.Context, args any, tc ToolContext) (string, error)
+}
+
+type ToolDef[A any] struct {
+	Name        string
+	Description string
+	Mutates     bool
+	// Run 必须尊重 ctx：Go 无法从外部中断 goroutine，不看 ctx 的工具超时后也收不回来。
+	Run func(ctx context.Context, args A, tc ToolContext) (string, error)
+}
+
+// DefineTool 从参数结构体 A 推断 JSON Schema（字段默认必填、不允许多余字段），
+// 并把严格解码和 A 的 Validate() 接成 Parse：Validate 承担 Zod 里 regex、refine 的角色。
+// schema 推断失败是编程错误（参数里有 chan、func 等），像 regexp.MustCompile 一样直接 panic。
+func DefineTool[A any](def ToolDef[A]) Tool {
+	inputSchema, err := inputSchemaFor[A]()
+	if err != nil {
+		panic(fmt.Sprintf("工具 %s 的参数无法生成 schema：%v", def.Name, err))
+	}
+	return Tool{
+		Spec:    ToolSpec{Name: def.Name, Description: def.Description, InputSchema: inputSchema},
+		Mutates: def.Mutates,
+		Parse: func(raw json.RawMessage) (any, error) {
+			var args A
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields() // 多余字段直接报错，而不是悄悄丢掉
+			if err := dec.Decode(&amp;args); err != nil {
+				return nil, err
+			}
+			if v, ok := any(args).(interface{ Validate() error }); ok {
+				if err := v.Validate(); err != nil {
+					return nil, err
+				}
+			}
+			return args, nil
+		},
+		Run: func(ctx context.Context, args any, tc ToolContext) (string, error) {
+			return def.Run(ctx, args.(A), tc)
+		},
+	}
+}
+
+func inputSchemaFor[A any]() (map[string]any, error) {
+	s, err := jsonschema.For[A](nil)
+	if err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	return m, json.Unmarshal(b, &amp;m)
 }
 </code></pre>
 
@@ -235,6 +395,163 @@ export async function runAgent(model: Model, tools: Tool[], messages: Message[],
   return { text: final.content, usage, steps: maxSteps, mutated, hitStepLimit: true };
 }
 </code></pre>
+<pre data-title="agent/run.go"><code class="lang-go">
+package agent
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+)
+
+type RunOptions struct {
+	RunID          string        // 用来派生幂等键
+	MaxSteps       int           // 默认 12
+	MaxInputTokens int           // 整个任务的输入 token 预算；0 表示不限
+	ToolTimeout    time.Duration // 单个工具的超时，默认 30 秒
+	MaxResultChars int           // 单条工具结果上限，默认 6000 字
+	// 用户取消不在这里：由调用方取消传入 RunAgent 的 ctx
+	OnEvent func(AgentEvent) // 接到 trace（第 14 章）；只读工具并行执行，可能被并发调用
+}
+
+func (o RunOptions) withDefaults() RunOptions {
+	if o.MaxSteps &lt;= 0 {
+		o.MaxSteps = 12
+	}
+	if o.ToolTimeout &lt;= 0 {
+		o.ToolTimeout = 30 * time.Second
+	}
+	if o.MaxResultChars &lt;= 0 {
+		o.MaxResultChars = 6000
+	}
+	return o
+}
+
+func (o RunOptions) emit(e AgentEvent) {
+	if o.OnEvent != nil {
+		o.OnEvent(e)
+	}
+}
+
+type EventKind string
+
+const (
+	EventModel EventKind = "model" // 填 Usage、ToolCalls
+	EventTool  EventKind = "tool"  // 填 Call、OK、Elapsed
+)
+
+type AgentEvent struct {
+	Kind      EventKind
+	Step      int
+	Usage     Usage
+	ToolCalls []ToolCall
+	Call      ToolCall
+	OK        bool
+	Elapsed   time.Duration
+}
+
+type RunResult struct {
+	Text         string
+	Messages     []Message // Go 的切片 append 不会反映到调用方，完整历史从这里拿
+	Usage        Usage
+	Steps        int
+	Mutated      bool // 是否执行过有副作用的工具：决定了失败后能不能整体重来
+	HitStepLimit bool
+}
+
+// AgentError 是 RunAgent 返回的唯一错误类型：不论是预算、拒答、模型调用失败还是取消，
+// 调用方都能拿到当时的消息列表和 Mutated，决定续跑还是重来。
+type AgentError struct {
+	Msg      string
+	Messages []Message
+	Mutated  bool
+	Err      error // 底层原因（模型调用失败、取消原因），可能为 nil
+}
+
+func (e *AgentError) Error() string {
+	if e.Err != nil {
+		return e.Msg + ": " + e.Err.Error()
+	}
+	return e.Msg
+}
+
+func (e *AgentError) Unwrap() error { return e.Err }
+
+func RunAgent(ctx context.Context, model Model, tools []Tool, messages []Message, opts RunOptions) (RunResult, error) {
+	opts = opts.withDefaults()
+	byName := make(map[string]Tool, len(tools))
+	specs := make([]ToolSpec, 0, len(tools)) // 按传入顺序，不从 map 遍历：顺序固定，利于提示缓存（第 2 章）
+	for _, t := range tools {
+		byName[t.Spec.Name] = t
+		specs = append(specs, t.Spec)
+	}
+	var usage Usage
+	mutated := false
+	fail := func(msg string, cause error) error {
+		return &amp;AgentError{Msg: msg, Messages: messages, Mutated: mutated, Err: cause}
+	}
+
+	call := func() (GenerateResult, error) {
+		if ctx.Err() != nil {
+			return GenerateResult{}, fail("任务已取消", context.Cause(ctx))
+		}
+		if opts.MaxInputTokens &gt; 0 &amp;&amp; usage.InputTokens &gt;= opts.MaxInputTokens {
+			return GenerateResult{}, fail(fmt.Sprintf("超出输入 token 预算（%d）", opts.MaxInputTokens), nil)
+		}
+		res, err := model.Generate(ctx, GenerateRequest{Messages: messages, Tools: specs})
+		if err != nil {
+			return res, fail("模型调用失败", err)
+		}
+		usage = usage.Add(res.Usage)
+		switch res.StopReason {
+		case StopRefusal:
+			return res, fail("模型拒绝执行", nil)
+		case StopMaxTokens:
+			return res, fail("模型输出被截断", nil)
+		}
+		messages = append(messages, Message{Role: RoleAssistant, Content: res.Content, ToolCalls: res.ToolCalls})
+		return res, nil
+	}
+
+	for step := 1; step &lt;= opts.MaxSteps; step++ {
+		res, err := call()
+		if err != nil {
+			return RunResult{}, err
+		}
+		opts.emit(AgentEvent{Kind: EventModel, Step: step, Usage: res.Usage, ToolCalls: res.ToolCalls})
+		if len(res.ToolCalls) == 0 {
+			return RunResult{Text: res.Content, Messages: messages, Usage: usage, Steps: step, Mutated: mutated}, nil
+		}
+
+		results, err := executeCalls(ctx, res.ToolCalls, byName, step, opts)
+		for _, r := range results {
+			mutated = mutated || r.mutated // 取消前已经执行的写操作也要算上
+		}
+		if err != nil {
+			return RunResult{}, fail("任务已取消", err)
+		}
+		for _, r := range results {
+			messages = append(messages, r.message)
+		}
+	}
+
+	// 步数用完：工具定义保持不变（不改前缀，缓存照样命中），但明确要求不再调用工具
+	messages = append(messages, Message{
+		Role:    RoleUser,
+		Content: "已达到步数上限。不要再调用工具，根据目前掌握的信息直接回答，并列出还没完成的部分。",
+	})
+	final, err := call()
+	if err != nil {
+		return RunResult{}, err
+	}
+	return RunResult{Text: final.Content, Messages: messages, Usage: usage, Steps: opts.MaxSteps, Mutated: mutated, HitStepLimit: true}, nil
+}
+</code></pre>
 
 <p>执行工具的部分单独拆出来。它的职责是：<strong>无论发生什么，都给每个 tool call 产出一条 tool 消息</strong>——除非用户取消了整个任务。</p>
 <pre data-title="agent/run.ts（续）：执行工具调用"><code class="lang-ts">
@@ -289,6 +606,99 @@ async function executeOne(call: ToolCall, byName: Map&lt;string, Tool&gt;, step:
 function truncate(text: string, max: number): string {
   if (text.length &lt;= max) return text;
   return `${text.slice(0, max)}\n…（已截断，原文共 ${text.length} 字。请缩小查询范围或翻页）`;
+}
+</code></pre>
+<pre data-title="agent/run.go（续）：执行工具调用"><code class="lang-go">
+type executed struct {
+	message Message
+	mutated bool
+}
+
+// executeCalls 返回的切片与 calls 一一对应（按调用顺序回填）。
+// 只有用户取消时才返回 error，此时切片里只有已完成的那部分。
+func executeCalls(ctx context.Context, calls []ToolCall, byName map[string]Tool, step int, opts RunOptions) ([]executed, error) {
+	isWrite := func(c ToolCall) bool { return byName[c.Name].Mutates }
+	out := make([]executed, len(calls))
+
+	// 只读工具互不影响，并行跑；各自写入自己的下标，不需要加锁
+	g, gctx := errgroup.WithContext(ctx)
+	for i, c := range calls {
+		if !isWrite(c) {
+			g.Go(func() (err error) {
+				out[i], err = executeOne(gctx, c, byName, step, opts)
+				return err
+			})
+		}
+	}
+	if err := g.Wait(); err != nil {
+		return out, err
+	}
+	// 有副作用的工具在只读工具之后，按模型给出的顺序逐个执行
+	for i, c := range calls {
+		if isWrite(c) {
+			var err error
+			if out[i], err = executeOne(ctx, c, byName, step, opts); err != nil {
+				return out, err
+			}
+		}
+	}
+	return out, nil
+}
+
+// executeOne 无论发生什么都产出一条 tool 消息；只有用户取消（ctx 被取消）时返回 error。
+func executeOne(ctx context.Context, call ToolCall, byName map[string]Tool, step int, opts RunOptions) (executed, error) {
+	fail := func(content string, mutated bool) executed {
+		return executed{
+			message: Message{Role: RoleTool, ToolCallID: call.ID, Content: content, IsError: true},
+			mutated: mutated,
+		}
+	}
+	tool, ok := byName[call.Name]
+	if !ok {
+		names := slices.Sorted(maps.Keys(byName)) // map 遍历顺序随机，排序后回灌内容才稳定
+		return fail(fmt.Sprintf("没有名为 %s 的工具。可用的工具：%s", call.Name, strings.Join(names, "、")), false), nil
+	}
+
+	args, err := tool.Parse(call.Args)
+	if err != nil {
+		return fail("参数不合法，请修正后重新调用：\n"+err.Error(), false), nil
+	}
+
+	// 单工具超时挂在用户的 ctx 下面：用户取消会传下去，超时只影响这一个工具
+	tctx, cancel := context.WithTimeoutCause(ctx, opts.ToolTimeout, fmt.Errorf("超过 %s 未完成", opts.ToolTimeout))
+	defer cancel()
+	started := time.Now()
+	text, err := tool.Run(tctx, args, ToolContext{IdempotencyKey: opts.RunID + ":" + call.ID})
+	opts.emit(AgentEvent{Kind: EventTool, Step: step, Call: call, OK: err == nil, Elapsed: time.Since(started)})
+	if err == nil {
+		return executed{
+			message: Message{Role: RoleTool, ToolCallID: call.ID, Content: truncate(text, opts.MaxResultChars)},
+			mutated: tool.Mutates,
+		}, nil
+	}
+
+	if ctx.Err() != nil {
+		// 用户取消：整个任务中止，不再回灌；有副作用的工具可能已经生效，照样记为 mutated
+		return executed{mutated: tool.Mutates}, context.Cause(ctx)
+	}
+	reason := err.Error()
+	if tctx.Err() != nil {
+		reason = context.Cause(tctx).Error() // 说清是超时，而不是笼统的 context deadline exceeded
+	}
+	if tool.Mutates {
+		// 超时或网络错误时请求可能已经生效：不能让模型盲目重试
+		return fail(fmt.Sprintf("执行结果未知（%s）。该操作可能已经生效，不要直接重试；先用查询工具确认当前状态。", reason), true), nil
+	}
+	return fail("执行失败："+reason, false), nil
+}
+
+// truncate 按字符（rune）计数：len(text) 是字节数，中文会被多算两三倍。
+func truncate(text string, max int) string {
+	runes := []rune(text)
+	if len(runes) &lt;= max {
+		return text
+	}
+	return fmt.Sprintf("%s\n…（已截断，原文共 %d 字。请缩小查询范围或翻页）", string(runes[:max]), len(runes))
 }
 </code></pre>
 
@@ -413,6 +823,54 @@ export class FakeModel implements Model {
   }
 }
 </code></pre>
+<pre data-title="agent/fake_model.go"><code class="lang-go">
+package agent
+
+import (
+	"context"
+	"errors"
+	"slices"
+)
+
+// Step 根据模型收到的消息列表给出一次回复。
+type Step func(messages []Message) GenerateResult
+
+var fakeUsage = Usage{InputTokens: 100, OutputTokens: 20}
+
+func Say(content string) Step {
+	return func([]Message) GenerateResult {
+		return GenerateResult{Content: content, StopReason: StopEnd, Usage: fakeUsage}
+	}
+}
+
+func Use(calls ...ToolCall) Step {
+	return func([]Message) GenerateResult {
+		return GenerateResult{ToolCalls: calls, StopReason: StopToolUse, Usage: fakeUsage}
+	}
+}
+
+// FakeModel 按顺序返回预先写好的回复；每次收到的消息列表都留档，供测试断言
+type FakeModel struct {
+	script []Step
+	Seen   [][]Message
+}
+
+func NewFakeModel(script ...Step) *FakeModel { return &amp;FakeModel{script: script} }
+
+func (m *FakeModel) Generate(ctx context.Context, req GenerateRequest) (GenerateResult, error) {
+	if err := ctx.Err(); err != nil {
+		return GenerateResult{}, err // 像真实模型一样响应取消，才能测取消路径
+	}
+	// 留档要拷贝：loop 之后还会 append。消息本身不会被改写，浅拷贝就够了
+	m.Seen = append(m.Seen, slices.Clone(req.Messages))
+	if len(m.script) == 0 {
+		return GenerateResult{}, errors.New("FakeModel 的脚本已用完：loop 比预期多请求了一次模型")
+	}
+	next := m.script[0]
+	m.script = m.script[1:]
+	return next(req.Messages), nil
+}
+</code></pre>
 
 <p>下面三个测试各自拦截一类真实的 bug。写测试前先问"一个合理的错误改动会让它失败吗"：</p>
 <pre data-title="agent/run.test.ts"><code class="lang-ts">
@@ -473,6 +931,125 @@ describe('runAgent', () =&gt; {
     expect(feedback &amp;&amp; 'content' in feedback &amp;&amp; feedback.content).toContain('不要直接重试');
   });
 });
+</code></pre>
+<pre data-title="agent/run_test.go"><code class="lang-go">
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+)
+
+var datePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+
+type searchArgs struct {
+	StartDate string `json:"start_date"`
+}
+
+func (a searchArgs) Validate() error {
+	if !datePattern.MatchString(a.StartDate) {
+		return fmt.Errorf("start_date：应为 YYYY-MM-DD，收到 %q", a.StartDate)
+	}
+	return nil
+}
+
+type sendArgs struct {
+	Subject string `json:"subject"`
+}
+
+var search = DefineTool(ToolDef[searchArgs]{
+	Name: "calendar_events_search", Description: "按日期搜索会议", Mutates: false,
+	Run: func(_ context.Context, a searchArgs, _ ToolContext) (string, error) {
+		return "2 个会议，日期 " + a.StartDate, nil
+	},
+})
+
+// newSend 每个测试各建一个，sent 记录真正发出去的邮件
+func newSend(sent *[]string) Tool {
+	return DefineTool(ToolDef[sendArgs]{
+		Name: "mail_send", Description: "发送邮件", Mutates: true,
+		Run: func(_ context.Context, a sendArgs, _ ToolContext) (string, error) {
+			*sent = append(*sent, a.Subject)
+			return "", errors.New("网关超时")
+		},
+	})
+}
+
+func start() []Message {
+	return []Message{{Role: RoleSystem, Content: "你是办公助理"}, {Role: RoleUser, Content: "查下周三的会"}}
+}
+
+func searchCall(id, date string) ToolCall {
+	return ToolCall{ID: id, Name: "calendar_events_search", Args: json.RawMessage(`{"start_date":"` + date + `"}`)}
+}
+
+func TestRunAgent(t *testing.T) {
+	// 拦截：有人把参数错误改成直接返回 error，或回灌内容里丢掉了具体字段
+	t.Run("参数校验失败时回灌具体错误，模型修正后工具只以合法参数执行一次", func(t *testing.T) {
+		model := NewFakeModel(
+			Use(searchCall("c1", "下周三")),
+			Use(searchCall("c2", "2026-12-02")),
+			Say("下周三有 2 个会"),
+		)
+		r, err := RunAgent(context.Background(), model, []Tool{search, newSend(new([]string))}, start(), RunOptions{RunID: "t1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feedback := model.Seen[1][len(model.Seen[1])-1]
+		if feedback.Role != RoleTool || feedback.ToolCallID != "c1" || !feedback.IsError {
+			t.Fatalf("回灌的应是 c1 的错误结果，实际：%+v", feedback)
+		}
+		if !strings.Contains(feedback.Content, "start_date") {
+			t.Errorf("回灌内容没有指出字段：%q", feedback.Content)
+		}
+		if r.Text != "下周三有 2 个会" {
+			t.Errorf("最终回答 = %q", r.Text)
+		}
+	})
+
+	// 拦截：步数上限失效导致死循环，或超限后直接返回 error 丢掉了所有进展
+	t.Run("达到步数上限后要求模型直接回答，而不是继续执行工具", func(t *testing.T) {
+		model := NewFakeModel(
+			Use(searchCall("l1", "2026-12-02")),
+			Use(searchCall("l2", "2026-12-02")),
+			Use(searchCall("l3", "2026-12-02")),
+			Say("没找到更多信息"),
+		)
+		r, err := RunAgent(context.Background(), model, []Tool{search}, start(), RunOptions{RunID: "t2", MaxSteps: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !r.HitStepLimit || r.Text != "没找到更多信息" {
+			t.Errorf("HitStepLimit = %v, Text = %q", r.HitStepLimit, r.Text)
+		}
+	})
+
+	// 拦截：有副作用的工具失败后被自动重试，或失败时没有标记 Mutated
+	t.Run("有副作用的工具失败时不自动重试，并提示模型先确认状态", func(t *testing.T) {
+		var sent []string
+		model := NewFakeModel(
+			Use(ToolCall{ID: "m1", Name: "mail_send", Args: json.RawMessage(`{"subject":"周会改期"}`)}),
+			Say("发送结果未知，请确认"),
+		)
+		r, err := RunAgent(context.Background(), model, []Tool{newSend(&amp;sent)}, start(), RunOptions{RunID: "t3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(sent, []string{"周会改期"}) || !r.Mutated {
+			t.Errorf("sent = %v, Mutated = %v", sent, r.Mutated)
+		}
+		feedback := model.Seen[1][len(model.Seen[1])-1]
+		if !strings.Contains(feedback.Content, "不要直接重试") {
+			t.Errorf("回灌内容没有提示先确认状态：%q", feedback.Content)
+		}
+	})
+}
 </code></pre>
 
 <div class="callout tip"><b>假模型测什么、不测什么</b>

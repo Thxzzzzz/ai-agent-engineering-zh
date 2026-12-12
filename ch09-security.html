@@ -256,6 +256,35 @@ export async function prepareSendEmail(args: { to: string[]; body: string }, ctx
   return { ok: true, proposal: await ctx.proposals.create('send_external_email', args) };
 }
 </code></pre>
+<pre data-title="send-email.go —— 收件人不能来自不可信内容"><code class="lang-go">
+type SendEmailArgs struct {
+	To   []string `json:"to"`
+	Body string   `json:"body"`
+}
+
+// ToolResult 回给模型：业务上的拒绝是给模型看的结果，不是 Go 的 error
+type ToolResult struct {
+	OK       bool      `json:"ok"`
+	Error    string    `json:"error,omitempty"`
+	Proposal *Proposal `json:"proposal,omitempty"`
+}
+
+func PrepareSendEmail(ctx context.Context, args SendEmailArgs, tc *ToolContext) (ToolResult, error) {
+	// 1. 结构校验：JSON 解码与 Validate() 在工具循环里已做（第 3 章），这里做业务校验
+	for _, addr := range args.To {
+		known := tc.Contacts[addr] || tc.UserMentioned[addr] // 通讯录或用户亲口提到的地址
+		if !known {
+			return ToolResult{Error: fmt.Sprintf("收件人 %s 既不在通讯录也不是你在请求里提到的，已拒绝。如确需发送，请让用户确认。", addr)}, nil
+		}
+	}
+	// 2. 外部收件人一律走审批（第 8 章），不在工具内直接发送
+	p, err := tc.Proposals.Create(ctx, "send_external_email", args)
+	if err != nil {
+		return ToolResult{}, fmt.Errorf("创建发送提案: %w", err) // 基础设施故障才是 error
+	}
+	return ToolResult{OK: true, Proposal: p}, nil
+}
+</code></pre>
 
 <h3>路径穿越</h3>
 <p>凡是让模型给出文件路径的工具（读写笔记、记忆目录），都要把路径规范化后确认仍在允许的根目录内。Anthropic 的 memory tool 文档就明确要求实现方防护路径穿越。</p>
@@ -271,6 +300,32 @@ export function safeResolve(root: string, userPath: string): string {
   return full;
 }
 // safeResolve('/data/memories', '../../etc/passwd') → 抛错
+</code></pre>
+<pre data-title="safe-path.go"><code class="lang-go">
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+func SafeResolve(root, userPath string) (string, error) {
+	base, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	rel := strings.TrimLeft(userPath, "/") // 去掉开头的 /，防止被当成绝对路径
+	if rel == "" {
+		return base, nil
+	}
+	// IsLocal 是纯词法判断：Clean 之后不含越出根目录的 ".."，Join 的结果必然在 base 之内
+	if !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("路径 %s 超出允许的目录", userPath)
+	}
+	return filepath.Join(base, rel), nil
+}
+
+// SafeResolve("/data/memories", "../../etc/passwd") → 返回错误
+// 词法检查挡不住指向外部的符号链接；真正读写文件时用 Go 1.24 的 os.OpenRoot(base)，经 *os.Root 打开
 </code></pre>
 
 <h3>外联请求：SSRF 与数据外泄</h3>
@@ -290,6 +345,31 @@ export function stripUntrustedImages(markdown: string): string {
       return `[无效图片链接已移除]`;
     }
   });
+}
+</code></pre>
+<pre data-title="render-guard.go —— 渲染前剥离非白名单的外链图片"><code class="lang-go">
+var allowedImageHosts = map[string]bool{"images.example.com": true}
+
+var markdownImage = regexp.MustCompile(`!\[([^\]]*)\]\(([^)\s]+)[^)]*\)`)
+
+func StripUntrustedImages(markdown string) string {
+	return markdownImage.ReplaceAllStringFunc(markdown, func(whole string) string {
+		m := markdownImage.FindStringSubmatch(whole) // ReplaceAllStringFunc 不给分组，重新匹配一次取 alt 与 url
+		alt, raw := m[1], m[2]
+		u, err := url.Parse(raw)
+		// url.Parse 会接受相对地址；没有 scheme 的和解析失败的一样按无效处理
+		if err != nil || u.Scheme == "" {
+			return "[无效图片链接已移除]"
+		}
+		host := strings.ToLower(u.Hostname())
+		if allowedImageHosts[host] {
+			return whole
+		}
+		if alt == "" {
+			alt = host
+		}
+		return fmt.Sprintf("[图片已移除：%s]", alt)
+	})
 }
 </code></pre>
 

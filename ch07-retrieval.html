@@ -65,6 +65,17 @@
 // 对每个文档，把它在各路召回里的排名取倒数再求和；k 通常取 60
 RRF(d) = Σ_路 1 / (k + rank_路(d))
 </code></pre>
+<pre data-title="RRF"><code class="lang-go">
+// 对每个文档，把它在各路召回里的排名取倒数再求和；k 通常取 60
+// ranks[i] 是文档 d 在第 i 路召回里的名次（从 1 开始）
+func RRFScore(ranks []int, k float64) float64 {
+	var score float64
+	for _, rank := range ranks {
+		score += 1 / (k + float64(rank))
+	}
+	return score
+}
+</code></pre>
 <p>一个文档在两路里都排得靠前，总分就高；只在一路里出现，也能凭借高排名入围。<code>k</code> 越大，排名之间的差距被抹得越平；原论文推荐 60。Elastic 的实验表明，精心调过权重的分数线性组合有时能比 RRF 更好，但 RRF 的优势是<strong>不需要对分数做任何校准</strong>，是一个稳健的起点。</p>
 
 <div class="widget" id="hybrid">
@@ -260,6 +271,39 @@ export function checkCitations(claims: Claim[], sources: Source[]) {
   return problems; // 非空时，把问题作为错误回灌给模型重试（第 3 章的校验重试模式）
 }
 </code></pre>
+<pre data-title="citations.go：校验模型给出的引用"><code class="lang-go">
+type Source struct{ ID, Title, URL, Text string }
+
+type Claim struct {
+	Text      string   `json:"text"`
+	SourceIDs []string `json:"sourceIds"`
+	Quote     *string  `json:"quote"` // nil 表示没有给原文摘录
+}
+
+// 模型输出的每个结论都必须引用本轮真实提供的来源；带了原文摘录的，摘录必须能在来源里找到
+func CheckCitations(claims []Claim, sources []Source) []string {
+	byID := make(map[string]Source, len(sources))
+	for _, s := range sources {
+		byID[s.ID] = s
+	}
+	var problems []string
+	for _, c := range claims {
+		if len(c.SourceIDs) == 0 {
+			problems = append(problems, "没有引用来源："+c.Text)
+		}
+		for _, id := range c.SourceIDs {
+			src, ok := byID[id]
+			switch {
+			case !ok:
+				problems = append(problems, fmt.Sprintf("引用了不存在的来源 %s：%s", id, c.Text))
+			case c.Quote != nil &amp;&amp; *c.Quote != "" &amp;&amp; !strings.Contains(src.Text, *c.Quote):
+				problems = append(problems, fmt.Sprintf("摘录不在来源 %s 中：%s", id, *c.Quote))
+			}
+		}
+	}
+	return problems // 非空时，把问题作为错误回灌给模型重试（第 3 章的校验重试模式）
+}
+</code></pre>
 
 <div class="quiz" data-answer="3">
 <p class="q">模型的回答里写着"根据《数据导出权限申请》[S7]，导出个人信息需要主管审批"，但这一轮只提供了 S1–S5 五段资料。正确的处理是？</p>
@@ -293,6 +337,37 @@ export function rrf(lists: Hit[][], k = 60, topN = 10): Hit[] {
 
 // 用法：两路各取 50 个候选，融合后取前 20 个交给重排，再取前 5 个放进上下文
 // const candidates = rrf([await bm25.search(q, 50), await vectors.search(q, 50)], 60, 20);
+</code></pre>
+<pre data-title="hybrid.go"><code class="lang-go">
+type Hit struct {
+	ID    string
+	Score float64
+}
+
+// k 通常取 60；Go 没有默认参数，由调用方显式传入
+func RRF(lists [][]Hit, k float64, topN int) []Hit {
+	fused := make(map[string]float64)
+	for _, list := range lists {
+		// 每一路先按自己的分数排序，只用排名参与融合；Clone 避免改动调用方的切片
+		ranked := slices.Clone(list)
+		slices.SortStableFunc(ranked, func(a, b Hit) int { return cmp.Compare(b.Score, a.Score) })
+		for i, hit := range ranked {
+			fused[hit.ID] += 1 / (k + float64(i+1))
+		}
+	}
+	out := make([]Hit, 0, len(fused))
+	for id, score := range fused {
+		out = append(out, Hit{ID: id, Score: score})
+	}
+	// map 的遍历顺序是随机的：同分时按 ID 排，保证结果可复现
+	slices.SortFunc(out, func(a, b Hit) int {
+		return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.ID, b.ID))
+	})
+	return out[:min(topN, len(out))]
+}
+
+// 用法：两路各取 50 个候选，融合后取前 20 个交给重排，再取前 5 个放进上下文
+// candidates := RRF([][]Hit{bm25Hits, vectorHits}, 60, 20)
 </code></pre>
 
 <h2>9 · 新鲜度与维护</h2>
