@@ -356,13 +356,13 @@
       const words = (s) => (s || '').split(/\s+/).filter(Boolean);
       const managed = new Set(steps.flatMap((li) => words(li.dataset.show)));
       const nodes = [...fig.querySelectorAll('[data-k]')];
+      const svgEl = fig.querySelector('svg'); // 全屏查看时会被搬走，按引用找它当前的滚动容器
       const caption = Course.el('div', { class: 'anim-caption', 'aria-live': 'polite' });
       const dots = Course.el('div', { class: 'anim-dots' });
       const prev = Course.el('button', { class: 'btn small', type: 'button', text: '← 上一步' });
       const next = Course.el('button', { class: 'btn small primary', type: 'button', text: '下一步 →' });
       const play = Course.el('button', { class: 'btn small', type: 'button', text: '▶ 自动播放' });
       const reset = Course.el('button', { class: 'btn small', type: 'button', text: '↺ 重来' });
-      const scroller = fig.querySelector('.diagram');
       let i = 0;
       let timer = null;
 
@@ -381,7 +381,7 @@
           n.classList.toggle('hl', lit);
           n.classList.toggle('k-dim', fig.hasAttribute('data-dim') && shown && hl.size > 0 && !lit);
         }
-        follow(scroller, nodes.filter((n) => n.classList.contains('hl')));
+        follow(svgEl && svgEl.parentElement, nodes.filter((n) => n.classList.contains('hl')));
         caption.innerHTML = `<b class="step-no">${i + 1}/${steps.length}</b>${steps[i].innerHTML}`;
         [...dots.children].forEach((d, j) => d.classList.toggle('on', j === i));
         prev.disabled = i === 0;
@@ -427,17 +427,211 @@
     scroller.scrollTo({ left: scroller.scrollLeft + center - box.left - scroller.clientWidth / 2, behavior: 'smooth' });
   }
 
-  // ---------- 窄屏看图 ----------
-  // 手机上 SVG 保持可读的最小宽度、在 .diagram 里横向滑动；工具条可切换成缩小看全图
+  // ---------- 看图 ----------
+  // 点图或右上角按钮全屏查看：默认适应屏幕，可缩放（按钮、+/- 键、Ctrl/触控板滚轮、双指捏合、双击）和拖动平移。
+  // 分步动画连同说明和控制条一起带进全屏，←/→ 切步骤。窄屏上图在正文里保持可读的最小宽度、横向滑动。
+  // .widget 里的图本身可点击（选组件等），不接管点击，也不移出组件。
   function setupDiagrams() {
+    let viewer = null;
     document.querySelectorAll('.diagram').forEach((d) => {
-      if (!d.querySelector('svg')) return;
-      const toggle = Course.el('button', { class: 'btn small', type: 'button', text: '缩小看全图' });
-      toggle.addEventListener('click', () => {
-        toggle.textContent = d.classList.toggle('fit') ? '放大看细节' : '缩小看全图';
-      });
-      d.after(Course.el('div', { class: 'diagram-tools' }, [Course.el('span', { text: '← 左右滑动看图 →' }), toggle]));
+      if (!d.querySelector(':scope > svg')) return;
+      const tools = Course.el('div', { class: 'diagram-tools' }, [Course.el('span', { text: '← 左右滑动看图 →' })]);
+      if (!d.closest('.widget')) {
+        const open = (e) => {
+          e.stopPropagation();
+          (viewer ||= createViewer()).open(d);
+        };
+        d.classList.add('zoomable');
+        d.addEventListener('click', open);
+        d.append(Course.el('button', { class: 'diagram-zoom', type: 'button', title: '全屏查看', 'aria-label': '全屏查看这张图', text: '⤢', onclick: open }));
+        tools.append(Course.el('button', { class: 'btn small', type: 'button', text: '⤢ 全屏查看', onclick: open }));
+      }
+      d.after(tools);
     });
+  }
+
+  function createViewer() {
+    const button = (text, label) => Course.el('button', { class: 'btn small', type: 'button', text, 'aria-label': label || text });
+    const zoomOut = button('−', '缩小');
+    const zoomIn = button('+', '放大');
+    const fitBtn = button('适应屏幕');
+    const closeBtn = button('✕ 关闭', '关闭全屏查看');
+    const pct = Course.el('span', { class: 'lb-pct', 'aria-live': 'polite' });
+    const title = Course.el('b', { class: 'lb-title' });
+    const stage = Course.el('div', { class: 'lb-stage' });
+    const foot = Course.el('div', { class: 'lb-foot' });
+    const box = Course.el('div', { class: 'lightbox', role: 'dialog', 'aria-modal': 'true', 'aria-label': '全屏查看图示', hidden: '' }, [
+      Course.el('div', { class: 'lb-head' }, [title, Course.el('div', { class: 'lb-zoom' }, [zoomOut, pct, zoomIn, fitBtn]), closeBtn]),
+      stage,
+      foot,
+    ]);
+    document.body.append(box);
+
+    // 打开时把节点原样搬进来、关闭时放回占位处，分步动画的状态和事件监听都跟着走
+    let src = null;
+    let svg = null;
+    let moved = [];
+    let opener = null;
+    let scrollY = 0;
+    let w = 0;
+    let h = 0;
+    let scale = 1;
+    let fitted = true;
+    const fitScale = () => Math.min((stage.clientWidth - 32) / w, (stage.clientHeight - 32) / h);
+    const limits = () => [Math.min(fitScale(), 1), Math.max(4, fitScale())];
+    const apply = () => {
+      svg.style.width = `${w * scale}px`;
+      pct.textContent = `${Math.round(scale * 100)}%`;
+      const [lo, hi] = limits();
+      zoomOut.disabled = scale <= lo + 1e-3;
+      zoomIn.disabled = scale >= hi - 1e-3;
+      stage.classList.toggle('pannable', stage.scrollWidth > stage.clientWidth || stage.scrollHeight > stage.clientHeight);
+    };
+    const fit = () => {
+      fitted = true;
+      scale = fitScale();
+      apply();
+    };
+    // 以 (cx, cy) 为锚点缩放：缩放前后这个点下面是图的同一位置
+    const zoom = (next, cx, cy) => {
+      const s = stage.getBoundingClientRect();
+      cx ??= s.left + s.width / 2;
+      cy ??= s.top + s.height / 2;
+      const r = svg.getBoundingClientRect();
+      const fx = (cx - r.left) / r.width;
+      const fy = (cy - r.top) / r.height;
+      const [lo, hi] = limits();
+      scale = Math.min(hi, Math.max(lo, next));
+      fitted = false;
+      apply();
+      const r2 = svg.getBoundingClientRect();
+      stage.scrollLeft += r2.left + fx * r2.width - cx;
+      stage.scrollTop += r2.top + fy * r2.height - cy;
+    };
+
+    const open = (d) => {
+      src = d;
+      svg = d.querySelector(':scope > svg');
+      opener = document.activeElement;
+      scrollY = window.scrollY;
+      ({ width: w, height: h } = svg.viewBox.baseVal || {});
+      if (!w || !h) ({ width: w, height: h } = svg.getBoundingClientRect());
+      const fig = d.closest('figure');
+      const anim = fig && fig.classList.contains('anim') ? fig : null;
+      const cap = fig && fig.querySelector('figcaption');
+      title.textContent = (cap && cap.textContent.trim()) || svg.getAttribute('aria-label') || '图示';
+      d.style.minHeight = `${d.offsetHeight}px`; // 图搬走后正文不塌，关闭时页面不跳
+      const nodes = [svg];
+      if (anim) nodes.push(...anim.querySelectorAll(':scope > .anim-caption, :scope > .anim-bar'));
+      moved = nodes.map((n) => {
+        const mark = document.createComment('');
+        n.before(mark);
+        return [mark, n];
+      });
+      stage.append(svg);
+      foot.append(...nodes.slice(1));
+      box.classList.toggle('anim', !!anim);
+      box.classList.toggle('anim-init', !!anim);
+      box.hidden = false;
+      document.body.classList.add('lb-open');
+      fit();
+      closeBtn.focus();
+    };
+    const close = () => {
+      if (box.hidden) return;
+      svg.style.width = '';
+      for (const [mark, n] of moved) mark.replaceWith(n);
+      moved = [];
+      src.style.minHeight = '';
+      box.hidden = true;
+      document.body.classList.remove('lb-open');
+      window.scrollTo({ top: scrollY, behavior: 'instant' });
+      closeBtn.blur();
+      if (opener && opener !== document.body && opener.focus) opener.focus({ preventScroll: true });
+    };
+
+    zoomOut.addEventListener('click', () => zoom(scale / 1.25));
+    zoomIn.addEventListener('click', () => zoom(scale * 1.25));
+    fitBtn.addEventListener('click', fit);
+    closeBtn.addEventListener('click', close);
+    addEventListener('resize', () => !box.hidden && fitted && fit());
+
+    document.addEventListener('keydown', (e) => {
+      if (box.hidden) return;
+      const bar = foot.querySelectorAll('.anim-bar > button');
+      if (e.key === 'Escape') close();
+      else if (e.key === '+' || e.key === '=') zoom(scale * 1.25);
+      else if (e.key === '-') zoom(scale / 1.25);
+      else if (e.key === '0') fit();
+      else if (e.key === 'ArrowLeft' && bar.length) bar[0].click();
+      else if (e.key === 'ArrowRight' && bar.length) bar[1].click();
+      else if (e.key === 'Tab') {
+        // 焦点留在全屏层里
+        const items = [...box.querySelectorAll('button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')];
+        const i = items.indexOf(document.activeElement);
+        if (e.shiftKey ? i <= 0 : i === items.length - 1) {
+          e.preventDefault();
+          items[e.shiftKey ? items.length - 1 : 0].focus();
+        }
+        return;
+      } else return;
+      e.preventDefault();
+    });
+
+    stage.addEventListener('wheel', (e) => {
+      if (!e.ctrlKey && !e.metaKey) return; // 普通滚轮照常滚动；触控板捏合会带 ctrlKey
+      e.preventDefault();
+      zoom(scale * Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY);
+    }, { passive: false });
+    stage.addEventListener('dblclick', (e) => (fitted ? zoom(Math.max(1, fitScale() * 2), e.clientX, e.clientY) : fit()));
+
+    // 双指捏合：单指平移交给浏览器原生滚动（touch-action: pan-x pan-y）
+    let pinch = null;
+    const span = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    stage.addEventListener('touchstart', (e) => {
+      if (e.touches.length === 2) pinch = { d: span(e.touches), s: scale };
+    }, { passive: true });
+    stage.addEventListener('touchmove', (e) => {
+      if (!pinch || e.touches.length !== 2) return;
+      e.preventDefault();
+      const [a, b] = e.touches;
+      zoom(pinch.s * (span(e.touches) / pinch.d), (a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
+    }, { passive: false });
+    stage.addEventListener('touchend', (e) => e.touches.length < 2 && (pinch = null));
+
+    // 鼠标拖动平移；移动超过几像素才算拖动，拖完不触发"点空白处关闭"
+    let drag = null;
+    let dragged = false;
+    stage.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'mouse' || e.button !== 0) return;
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, l: stage.scrollLeft, t: stage.scrollTop, moving: false };
+      dragged = false;
+    });
+    stage.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      if (!drag.moving && Math.hypot(dx, dy) > 4) {
+        drag.moving = true;
+        stage.setPointerCapture(drag.id);
+        stage.classList.add('dragging');
+      }
+      if (drag.moving) {
+        stage.scrollLeft = drag.l - dx;
+        stage.scrollTop = drag.t - dy;
+      }
+    });
+    const endDrag = () => {
+      if (!drag) return;
+      dragged = drag.moving;
+      drag = null;
+      stage.classList.remove('dragging');
+    };
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
+    stage.addEventListener('click', (e) => e.target === stage && !dragged && close());
+
+    return { open };
   }
 
   // ---------- 选项卡 ----------
