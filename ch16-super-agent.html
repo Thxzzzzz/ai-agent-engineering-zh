@@ -132,7 +132,7 @@
 
 <h3>计算与执行环境分离</h3>
 <p>据解读文章转述，原文把 Agent Loop 放在云端无状态的容器里，会话状态存数据库，容器可以随时扩缩、重启；命令则在用户自己的机器上执行，那里只跑一个不保存会话状态的轻量 daemon。理由很实际：真实的开发环境里有未提交的改动、私有凭据、内网依赖，把它们同步到云端既贵又容易漏；而 Agent Loop 不在本机，笔记本离线时任务也不会丢，设备重新上线后接着执行待办的命令。这和第 12 章"大脑与手分离"是同一个思路。</p>
-<p>开源原型做得更简单：主会话和所有 Worker 都跑在一个 DeepSeek Harness 进程里，每张工单一个 Worker 会话（名为 <code>worker-&lt;工单 id&gt;</code>）和一个目录，通常用 <code>git worktree</code> 建出来。</p>
+<p>开源原型做得更简单：主会话和所有 Worker 都跑在一个 DeepSeek Harness 进程里（运行时本身见 <a href="case-deepseek-harness.html">DeepSeek Harness 研读</a>），每张工单一个 Worker 会话（名为 <code>worker-&lt;工单 id&gt;</code>）和一个目录，通常用 <code>git worktree</code> 建出来。</p>
 
 <div class="quiz" data-answer="3">
 <p class="q">为什么不让 Router 自己顺手把小任务做掉，而一律派给 Worker？</p>

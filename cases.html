@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>名作研读 · AI Agent 工程</title>
-<meta name="description" content="怎么读一个成熟 agent 项目的源码：六问读码法、推荐路线，以及同一个工程问题在 9 个知名项目里分别去哪读。">
+<meta name="description" content="怎么读一个成熟 agent 项目的源码：六问读码法、推荐路线，以及同一个工程问题在 10 个知名项目里分别去哪读。">
 <link rel="stylesheet" href="assets/css/course.css">
 <script src="assets/js/manifest.js"></script>
 <script defer src="assets/js/course.js"></script>
@@ -25,12 +25,12 @@
 <div class="eyebrow">第六部分 · 名作研读</div>
 <h1>名作研读：怎么读一个成熟 Agent 项目的源码</h1>
 <p class="lead">前面的章节告诉你"应该怎么做"，复盘告诉你"缺了知识会怎样"。这一部分补上第三块：看业界最成熟的那批 agent 项目<strong>实际是怎么做的</strong>。读懂它们的源码，是从"会写 agent"走向"能评判、能设计 agent 系统"最快的路。</p>
-<div class="meta"><span>约 20 分钟</span><span>前置：读完第 1–15 章更佳</span><span>9 个项目 · 全部固定到具体提交</span></div>
+<div class="meta"><span>约 20 分钟</span><span>前置：读完第 1–15 章更佳</span><span>10 个项目 · 全部固定到具体提交</span></div>
 
 <div class="goals"><b>学完你能</b>
 <ul>
   <li>用"六问读码法"在一两个小时内摸清一个陌生 agent 仓库的骨架</li>
-  <li>对同一个工程问题（循环、工具、上下文、权限、恢复、记忆），说出 9 个项目各自的做法与取舍</li>
+  <li>对同一个工程问题（循环、工具、上下文、权限、恢复、记忆），说出 10 个项目各自的做法与取舍</li>
   <li>按自己的目标选择研读路线，而不是从头到尾硬读</li>
 </ul></div>
 
@@ -86,15 +86,15 @@
   <li><strong>画一张自己的图</strong>：读完六问，凭记忆画出数据流图，再回去对照源码。画不出来的地方就是没读懂的地方。</li>
 </ul></div>
 
-<h2>3 · 同一个问题，九种做法</h2>
-<p>选一个问题，看 9 个项目分别怎么做、去哪个文件读。源码链接都固定在各篇研读的版本上。标"—"的格子表示<strong>研读页没有展开这一点</strong>，不代表项目没有这个能力。</p>
+<h2>3 · 同一个问题，十种做法</h2>
+<p>选一个问题，看 10 个项目分别怎么做、去哪个文件读。源码链接都固定在各篇研读的版本上。标"—"的格子表示<strong>研读页没有展开这一点</strong>，不代表项目没有这个能力。</p>
 <div class="widget">
   <div class="w-title">读码对照矩阵</div>
   <div class="concerns" id="concerns"></div>
   <div class="mx" id="mx"></div>
 </div>
 
-<h2>4 · 九个项目一览</h2>
+<h2>4 · 十个项目一览</h2>
 <table>
 <tr><th>项目</th><th>研读版本</th><th>一句话定位</th><th>最值得读的地方</th></tr>
 <tr><td><a href="case-claude-code.html">Claude Code</a></td><td>闭源 · 官方文档与社区分析（2026-11）</td><td>单线程主循环 + 丰富的确定性扩展点</td><td>hooks、权限模式、子 agent 的上下文隔离</td></tr>
@@ -106,6 +106,7 @@
 <tr><td><a href="case-letta.html">Letta</a></td><td>archive 56ba9c2 · 2026-08-13 · Apache-2.0</td><td>MemGPT 的工程化：分层记忆、状态落库</td><td>记忆块、0.9 倍窗口压缩、sleep-time 分工</td></tr>
 <tr><td><a href="case-langgraph.html">LangGraph</a></td><td>f961053 · 2026-11-24 · MIT</td><td>Pregel 式超步执行 + 检查点</td><td>interrupt 与恢复时的节点重跑、durability 模式</td></tr>
 <tr><td><a href="case-goose.html">goose</a></td><td>8256b9a · 2026-11-25 · Apache-2.0</td><td>以 MCP 为骨架，扩展一律是 MCP server</td><td>有序可重入的 Operation 流水线、工具延迟加载</td></tr>
+<tr><td><a href="case-deepseek-harness.html">DeepSeek Harness</a></td><td>da0d984 · 2026-12-05 · MIT</td><td>极小内核加一百多个可替换插件</td><td>会话日志即真源、长命令转后台 job、按来源角色授权</td></tr>
 </table>
 
 <h2>5 · 按目标选路线</h2>
@@ -124,6 +125,7 @@
   <li><a href="case-langgraph.html">LangGraph</a>：检查点、中断与持久执行，对照第 10 章。</li>
   <li><a href="case-gemini-cli.html">Gemini CLI</a>：策略引擎与压缩服务，对照复盘 N12、N17。</li>
   <li><a href="case-goose.html">goose</a>：用 MCP 统一扩展，工具面太宽时的延迟加载。</li>
+  <li><a href="case-deepseek-harness.html">DeepSeek Harness</a>：常驻 agent 的运行时，长命令不阻塞会话、IM 消息不授予权限，对照第 16 章。</li>
 </ol>
 </div>
 <div class="tab-panel" data-label="想把上下文工程做扎实">
@@ -150,7 +152,7 @@
 <div class="takeaways"><b>本章要点</b>
 <ul>
   <li>读源码要固定版本、只读不跑、带着问题读：循环、工具、上下文、权限、恢复、记忆。</li>
-  <li>同一个问题在 9 个项目里有完全不同的解法，比较它们才能看清取舍，而不是记住某一种写法。</li>
+  <li>同一个问题在 10 个项目里有完全不同的解法，比较它们才能看清取舍，而不是记住某一种写法。</li>
   <li>注释和 README 只是线索，以代码为准；测试和提交历史能告诉你作者为什么这样写。</li>
 </ul></div>
 
@@ -180,6 +182,7 @@ window.addEventListener('DOMContentLoaded', () => {
     letta: 'https://github.com/letta-ai/letta/blob/56ba9c25552605eec89de8ed3dc6394b625c1993/',
     lg: 'https://github.com/langchain-ai/langgraph/blob/f96105368f9e9385d4c9e38bffaa457aba17f095/',
     goose: 'https://github.com/aaif-goose/goose/blob/8256b9ac9ffae7d19ef1db1f57e37f84c44915bd/',
+    dsh: 'https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/',
     cc: 'https://code.claude.com/docs/en/',
   };
   const CONCERNS = [
@@ -258,6 +261,14 @@ window.addEventListener('DOMContentLoaded', () => {
       context: ['上下文 80% 时压缩；可选的工具延迟加载', [['goose', 'crates/goose/src/agents/services.rs', 'agents/services.rs']]],
       perm: ['权限检查器，与其他检查器依次装配', [['goose', 'crates/goose/src/permission/permission_inspector.rs', 'permission_inspector.rs']]],
       state: null,
+      memory: null,
+    }],
+    ['DeepSeek Harness', 'case-deepseek-harness.html', {
+      loop: ['inbox 驱动的轮次循环；followup / steer / inject 三种投递语义', [['dsh', 'packages/core/agent-loop/src/agent.ts', 'agent-loop/agent.ts']]],
+      tools: ['工具流水线 pre-execute → 守卫 → 执行 → post；长命令前台超时转后台 job', [['dsh', 'packages/shell/tool-bash/src/index.ts', 'tool-bash'], ['dsh', 'packages/jobs/tool-jobs/src/index.ts', 'tool-jobs']]],
+      context: ['系统提示尽量追加；spill 12,500 token；压缩阈值 0.8W 与输出预留取小', [['dsh', 'packages/compaction/compaction-basic/README.zh.md', 'compaction-basic'], ['dsh', 'packages/spill/spill-policy/src/index.ts', 'spill-policy']]],
+      perm: ['沙箱优先、审批只用于升权；IM 来源不授予权限', [['dsh', 'docs/subsystems/approval.zh.md', 'approval'], ['dsh', 'docs/subsystems/im.zh.md', 'im']]],
+      state: ['仅追加的会话日志是唯一真源，请求从日志派生', [['dsh', 'docs/architecture.zh.md', 'architecture.zh.md']]],
       memory: null,
     }],
   ];

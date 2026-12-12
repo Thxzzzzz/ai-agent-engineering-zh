@@ -71,6 +71,7 @@ window.COURSE = {
         { id: 'case-letta', file: 'case-letta.html', title: 'Letta：分层记忆与 sleep-time 整理', short: 'Letta', minutes: 40 },
         { id: 'case-langgraph', file: 'case-langgraph.html', title: 'LangGraph：检查点、中断与持久执行', short: 'LangGraph', minutes: 40 },
         { id: 'case-goose', file: 'case-goose.html', title: 'goose：以 MCP 为骨架的扩展体系', short: 'goose', minutes: 40 },
+        { id: 'case-deepseek-harness', file: 'case-deepseek-harness.html', title: 'DeepSeek Harness：一切皆插件的 agent 运行时', short: 'DeepSeek Harness', minutes: 45 },
       ],
     },
     {
