@@ -188,6 +188,76 @@ export const migrations: string[] = [
   `,
 ];
 </code></pre>
+<pre data-title="store/migrations.go"><code class="lang-go">
+package store
+
+// migrations 按顺序执行，已执行到第几个记在 SQLite 的 user_version 里。只追加，不修改已发布的迁移。
+var migrations = []string{
+	// 1：提案、发件箱、事件日志（P3）
+	`
+  CREATE TABLE proposals (
+    id            TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL,              -- reply：代发回复；profile_update：改人物档案（P4）
+    target        TEXT NOT NULL,              -- 发给谁 / 改谁的档案
+    body          TEXT NOT NULL,              -- 模型起草的内容
+    final_body    TEXT,                       -- 批准时的内容（可能被人改写过）
+    status        TEXT NOT NULL CHECK (status IN ('pending','approved','rejected','expired','executing','done','failed')),
+    confidence    REAL NOT NULL,
+    source_ref    TEXT NOT NULL,              -- 依据的工单 / 消息 id
+    auto_approved INTEGER NOT NULL DEFAULT 0,
+    reason        TEXT,                       -- 拒绝理由、策略判断
+    error         TEXT,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL
+  );
+  CREATE INDEX proposals_status ON proposals(status);
+  CREATE TABLE outbox (
+    idempotency_key TEXT PRIMARY KEY,         -- 提案 id + 正文的哈希：同一内容只会有一行
+    proposal_id     TEXT NOT NULL REFERENCES proposals(id),
+    target          TEXT NOT NULL,
+    body            TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('queued','sent','failed')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    remote_id       TEXT,
+    last_error      TEXT,
+    created_at      INTEGER NOT NULL,
+    sent_at         INTEGER
+  );
+  CREATE TABLE events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    proposal_id TEXT NOT NULL,
+    type        TEXT NOT NULL,
+    detail      TEXT,
+    at          INTEGER NOT NULL
+  );
+  `,
+	// 2：长期记忆与人物档案（P4）
+	`
+  CREATE TABLE memories (
+    id                TEXT PRIMARY KEY,
+    subject           TEXT NOT NULL,          -- 关于谁 / 什么：一个人、一个项目，或 "me"
+    content           TEXT NOT NULL,          -- 一句话事实
+    source_message_id TEXT NOT NULL,          -- 出处，可追溯
+    importance        INTEGER NOT NULL CHECK (importance BETWEEN 1 AND 10),
+    origin            TEXT NOT NULL CHECK (origin IN ('auto', 'manual')),
+    created_at        INTEGER NOT NULL,       -- 我们什么时候记下的（系统时间）
+    last_accessed_at  INTEGER NOT NULL,       -- 最近一次被检索到
+    valid_from        INTEGER NOT NULL,       -- 这件事从什么时候起成立（事件时间）
+    valid_to          INTEGER,                -- 什么时候不再成立；NULL = 仍然有效
+    supersedes        TEXT REFERENCES memories(id)
+  );
+  CREATE INDEX memories_valid_subject ON memories(subject) WHERE valid_to IS NULL;
+  CREATE VIRTUAL TABLE memories_fts USING fts5(memory_id UNINDEXED, subject, content, tokenize = 'trigram');
+  CREATE TABLE profiles (
+    subject      TEXT PRIMARY KEY,
+    profile      TEXT NOT NULL,               -- 模型综合出的档案（JSON）
+    manual_notes TEXT NOT NULL DEFAULT '',    -- 人手写的备注，自动流程永不覆盖
+    updated_at   INTEGER NOT NULL
+  );
+  `,
+}
+</code></pre>
 <div class="callout note"><b>为什么状态用 CHECK 约束</b><p>状态拼错一个字母（<code>'aproved'</code>）是很难发现的 bug：那条记录从此不在任何查询里出现。数据库层的 CHECK 让它在写入时就报错。</p></div>
 
 <h3>第 2 步：打开数据库 <code>src/store/db.ts</code></h3>
@@ -214,6 +284,79 @@ function migrate(db: Database): void {
       db.run(`PRAGMA user_version = ${v + 1}`);
     })();
   }
+}
+</code></pre>
+<pre data-title="store/db.go"><code class="lang-go">
+// Package store 打开 SQLite 数据库并执行迁移。驱动是纯 Go 的 modernc.org/sqlite，不需要 cgo。
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+
+	_ "modernc.org/sqlite" // 注册驱动名 "sqlite"
+)
+
+// Open 打开（必要时创建）数据库并执行迁移。path 为 ":memory:" 时是内存库，测试用。
+// PRAGMA 写在 DSN 里，驱动对每个新连接都会执行：
+// WAL 让 CLI 和后台进程可以同时读写同一个库；busy_timeout 让写冲突时等一会儿而不是立刻报错；
+// _txlock=immediate 让事务一开始就拿写锁，避免两个进程都先读后写、升级写锁时互相卡死。
+func Open(path string) (*sql.DB, error) {
+	dsn := path + "?_pragma=busy_timeout(5000)&amp;_pragma=foreign_keys(1)&amp;_pragma=journal_mode(WAL)&amp;_txlock=immediate"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	// SQLite 同一时刻只有一个写者；只开一个连接，内存库也不会因为换了连接而变成另一个空库。
+	// 代价：事务进行中不能再用 db 发查询（会一直等这个连接），事务里的读写一律走 tx。
+	db.SetMaxOpenConns(1)
+	if err := migrate(context.Background(), db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// DBTX 是 *sql.DB 和 *sql.Tx 的共同部分：同一个函数既能单独执行，也能放进调用方的事务里。
+type DBTX interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// InTx 在一个事务里执行 fn：fn 返回错误就整个回滚，否则提交。
+func InTx(ctx context.Context, db *sql.DB, fn func(tx *sql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// 每个迁移在一个事务里执行，失败就整个回滚，user_version 也不会前进。
+func migrate(ctx context.Context, db *sql.DB) error {
+	var current int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&amp;current); err != nil {
+		return err
+	}
+	for v := current; v &lt; len(migrations); v++ {
+		err := InTx(ctx, db, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, migrations[v]); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", v+1))
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("执行第 %d 个迁移失败：%w", v+1, err)
+		}
+	}
+	return nil
 }
 </code></pre>
 
@@ -348,6 +491,304 @@ export function recoverInterrupted(db: Database, now = Date.now()): number {
   return stuck.length;
 }
 </code></pre>
+<pre data-title="proposals/proposals.go"><code class="lang-go">
+// Package proposals 是 P3 的提案状态机：一切对外动作皆提案，发不发由人（或人明确授权的策略）决定。
+package proposals
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"agentlab/store"
+)
+
+type Status string
+
+const (
+	Pending   Status = "pending"
+	Approved  Status = "approved"
+	Rejected  Status = "rejected"
+	Expired   Status = "expired"
+	Executing Status = "executing"
+	Done      Status = "done"
+	Failed    Status = "failed"
+)
+
+// Proposal 对应 proposals 表的一行；时间都是 Unix 毫秒，可为 NULL 的列用指针。
+type Proposal struct {
+	ID           string  `json:"id"`
+	Kind         string  `json:"kind"`
+	Target       string  `json:"target"`
+	Body         string  `json:"body"`
+	FinalBody    *string `json:"final_body"`
+	Status       Status  `json:"status"`
+	Confidence   float64 `json:"confidence"`
+	SourceRef    string  `json:"source_ref"`
+	AutoApproved bool    `json:"auto_approved"`
+	Reason       *string `json:"reason"`
+	Error        *string `json:"error"`
+	CreatedAt    int64   `json:"created_at"`
+	UpdatedAt    int64   `json:"updated_at"`
+	ExpiresAt    int64   `json:"expires_at"`
+}
+
+// ErrConflict 表示状态迁移没有成功：提案不存在，或当前状态不允许这条箭头。用 errors.Is 判断。
+var ErrConflict = errors.New("状态冲突")
+
+const columns = "id, kind, target, body, final_body, status, confidence, source_ref, auto_approved, reason, error, created_at, updated_at, expires_at"
+
+// Draft 是新建提案需要的字段：模型起草的内容和它的依据。
+type Draft struct {
+	Kind       string
+	Target     string
+	Body       string
+	Confidence float64
+	SourceRef  string
+	TTL        time.Duration // 0 表示默认 24 小时
+}
+
+func Create(ctx context.Context, db store.DBTX, p Draft, now time.Time) (Proposal, error) {
+	ttl := p.TTL
+	if ttl == 0 {
+		ttl = 24 * time.Hour
+	}
+	id := strings.ToLower(rand.Text()[:8])
+	ms := now.UnixMilli()
+	_, err := db.ExecContext(ctx,
+		`INSERT INTO proposals (id, kind, target, body, status, confidence, source_ref, created_at, updated_at, expires_at)
+		 VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+		id, p.Kind, p.Target, p.Body, p.Confidence, p.SourceRef, ms, ms, now.Add(ttl).UnixMilli())
+	if err != nil {
+		return Proposal{}, err
+	}
+	if err := logEvent(ctx, db, id, "created", "", now); err != nil {
+		return Proposal{}, err
+	}
+	return Get(ctx, db, id)
+}
+
+// Get 取一条提案；不存在时返回 sql.ErrNoRows。
+func Get(ctx context.Context, db store.DBTX, id string) (Proposal, error) {
+	return scan(db.QueryRowContext(ctx, "SELECT "+columns+" FROM proposals WHERE id = ?", id))
+}
+
+// List 按创建时间列出提案；status 为空表示全部。
+func List(ctx context.Context, db store.DBTX, status Status) ([]Proposal, error) {
+	query, args := "SELECT "+columns+" FROM proposals ORDER BY created_at", []any{}
+	if status != "" {
+		query, args = "SELECT "+columns+" FROM proposals WHERE status = ? ORDER BY created_at", []any{status}
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Proposal
+	for rows.Next() {
+		p, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func scan(row interface{ Scan(...any) error }) (Proposal, error) {
+	var p Proposal
+	err := row.Scan(&amp;p.ID, &amp;p.Kind, &amp;p.Target, &amp;p.Body, &amp;p.FinalBody, &amp;p.Status, &amp;p.Confidence, &amp;p.SourceRef,
+		&amp;p.AutoApproved, &amp;p.Reason, &amp;p.Error, &amp;p.CreatedAt, &amp;p.UpdatedAt, &amp;p.ExpiresAt)
+	return p, err
+}
+
+func logEvent(ctx context.Context, db store.DBTX, proposalID, typ, detail string, now time.Time) error {
+	_, err := db.ExecContext(ctx, "INSERT INTO events (proposal_id, type, detail, at) VALUES (?, ?, ?, ?)",
+		proposalID, typ, nullIfEmpty(detail), now.UnixMilli())
+	return err
+}
+
+// Fields 是状态迁移时顺带要改的列；nil 表示不改。Reason、Error 指向空字符串表示清空（写 NULL）。
+type Fields struct {
+	FinalBody    *string
+	AutoApproved *bool
+	Reason       *string
+	Error        *string
+}
+
+// Transition 是状态迁移的唯一入口：UPDATE … WHERE status IN (允许的起点)，靠影响行数判断成没成。
+// 两个进程同时批准同一条，只有一个能把 pending 改掉，另一个拿到 ErrConflict。
+func Transition(ctx context.Context, db store.DBTX, id string, from []Status, to Status, f Fields, now time.Time) error {
+	sets := []string{"status = ?", "updated_at = ?"}
+	args := []any{to, now.UnixMilli()}
+	set := func(col string, v any) { sets = append(sets, col+" = ?"); args = append(args, v) }
+	if f.FinalBody != nil {
+		set("final_body", *f.FinalBody)
+	}
+	if f.AutoApproved != nil {
+		set("auto_approved", *f.AutoApproved)
+	}
+	if f.Reason != nil {
+		set("reason", nullIfEmpty(*f.Reason))
+	}
+	if f.Error != nil {
+		set("error", nullIfEmpty(*f.Error))
+	}
+	args = append(args, id)
+	for _, s := range from {
+		args = append(args, s)
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(from)), ", ")
+	res, err := db.ExecContext(ctx,
+		fmt.Sprintf("UPDATE proposals SET %s WHERE id = ? AND status IN (%s)", strings.Join(sets, ", "), placeholders), args...)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		current, err := Get(ctx, db, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w：没有提案 %s", ErrConflict, id)
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w：提案 %s 当前是 %s，不能改成 %s", ErrConflict, id, current.Status, to)
+	}
+	detail := ""
+	if f.Reason != nil {
+		detail = *f.Reason
+	} else if f.Error != nil {
+		detail = *f.Error
+	}
+	return logEvent(ctx, db, id, string(to), detail, now)
+}
+
+// IdempotencyKey 由"这条消息是什么"决定：同一提案、同一正文得到同一个键；改写后的正文是另一条消息。
+func IdempotencyKey(proposalID, body string) string {
+	sum := sha256.Sum256([]byte(proposalID + "\n" + body))
+	return hex.EncodeToString(sum[:])[:32]
+}
+
+type ApproveOptions struct {
+	EditedBody string // 非空表示改写后批准
+	Auto       bool   // 由策略自动批准
+}
+
+// Approve 改状态 + 写发件箱放在同一个事务里（transactional outbox）。要么都成，要么都没发生。
+func Approve(ctx context.Context, db *sql.DB, id string, opts ApproveOptions, now time.Time) error {
+	return store.InTx(ctx, db, func(tx *sql.Tx) error {
+		p, err := Get(ctx, tx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w：没有提案 %s", ErrConflict, id)
+		}
+		if err != nil {
+			return err
+		}
+		body := p.Body
+		if opts.EditedBody != "" {
+			body = opts.EditedBody
+		}
+		// failed 的可以再批准一次：同样的正文得到同样的幂等键，对方服务会去重
+		err = Transition(ctx, tx, id, []Status{Pending, Failed}, Approved,
+			Fields{FinalBody: &amp;body, AutoApproved: &amp;opts.Auto, Error: ptr("")}, now)
+		if err != nil {
+			return err
+		}
+		if p.Kind != "reply" {
+			return nil // 非对外发送的提案（如 P4 的档案修改）由各自的执行器处理
+		}
+		key := IdempotencyKey(id, body)
+		var existing string
+		err = tx.QueryRowContext(ctx, "SELECT status FROM outbox WHERE idempotency_key = ?", key).Scan(&amp;existing)
+		if err != nil &amp;&amp; !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if existing == "sent" {
+			return Transition(ctx, tx, id, []Status{Approved}, Done, Fields{Reason: ptr("这段内容之前已经发出过")}, now)
+		}
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO outbox (idempotency_key, proposal_id, target, body, status, created_at) VALUES (?, ?, ?, ?, 'queued', ?)
+			 ON CONFLICT(idempotency_key) DO UPDATE SET status = 'queued', last_error = NULL WHERE outbox.status = 'failed'`,
+			key, id, p.Target, body, now.UnixMilli())
+		return err
+	})
+}
+
+func Reject(ctx context.Context, db store.DBTX, id, reason string, now time.Time) error {
+	return Transition(ctx, db, id, []Status{Pending, Failed}, Rejected, Fields{Reason: &amp;reason}, now)
+}
+
+// ExpireStale 作废过期的待审批提案：待审批太久的草稿多半已经不合时宜，宁可作废也不要晚发。
+func ExpireStale(ctx context.Context, db *sql.DB, now time.Time) (int, error) {
+	ids, err := idsWhere(ctx, db, "status = 'pending' AND expires_at &lt; ?", now.UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		if err := Transition(ctx, db, id, []Status{Pending}, Expired, Fields{Reason: ptr("超过有效期未处理")}, now); err != nil {
+			return 0, err
+		}
+	}
+	return len(ids), nil
+}
+
+// RecoverInterrupted 是启动恢复：上次进程在"发送中"退出，不知道到底发没发出去。不自动重发，退回待审批让人决定；
+// 再批准时用的是同一个幂等键，对方若已收到会去重，不会发两遍。
+func RecoverInterrupted(ctx context.Context, db *sql.DB, now time.Time) (int, error) {
+	ids, err := idsWhere(ctx, db, "status = 'executing'")
+	if err != nil {
+		return 0, err
+	}
+	err = store.InTx(ctx, db, func(tx *sql.Tx) error {
+		for _, id := range ids {
+			msg := "上次发送时进程中断，不确定是否已发出；可直接重新批准，不会重复发送"
+			if err := Transition(ctx, tx, id, []Status{Executing}, Pending, Fields{Error: &amp;msg}, now); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, "UPDATE outbox SET status = 'failed', last_error = '进程中断' WHERE proposal_id = ? AND status = 'queued'", id)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return len(ids), err
+}
+
+func idsWhere(ctx context.Context, db store.DBTX, where string, args ...any) ([]string, error) {
+	rows, err := db.QueryContext(ctx, "SELECT id FROM proposals WHERE "+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&amp;id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func nullIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func ptr[T any](v T) *T { return &amp;v }
+</code></pre>
 
 <h3>第 4 步：发件箱与发送器 <code>src/outbox.ts</code></h3>
 <p>发送器只做一件事：把排队的消息送出去，处理重试。注意每次成功都在一个事务里同时更新发件箱和提案状态。</p>
@@ -402,6 +843,130 @@ export async function drainOutbox(db: Database, sender: Sender, opts: { maxAttem
   return report;
 }
 </code></pre>
+<pre data-title="outbox/outbox.go"><code class="lang-go">
+// Package outbox 把发件箱里排队的消息发出去，并提供几种发送器。
+package outbox
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+
+	"agentlab/proposals"
+	"agentlab/store"
+)
+
+// Message 是一条要发出去的消息。IdempotencyKey 由内容决定，重试时不变。
+type Message struct {
+	IdempotencyKey string
+	Target         string
+	Body           string
+}
+
+// Sender 是外部发送接口的抽象。真实实现可以是邮件、IM、工单系统；要求它支持幂等键（或自己按幂等键去重）。
+type Sender interface {
+	Send(ctx context.Context, msg Message) (remoteID string, err error)
+}
+
+type Options struct {
+	MaxAttempts int              // 0 表示默认 3
+	Now         func() time.Time // nil 表示 time.Now
+}
+
+type Report struct {
+	Sent   int `json:"sent"`
+	Failed int `json:"failed"`
+}
+
+type row struct {
+	key, proposalID, target, body string
+	attempts                      int
+}
+
+// Drain 把发件箱里排队的消息发出去。每条：approved → executing → done；失败重试，超过次数标 failed 交还给人。
+// 外部调用一律在事务之外：网络请求可能很慢，不能长时间锁住数据库。
+func Drain(ctx context.Context, db *sql.DB, sender Sender, opts Options) (Report, error) {
+	maxAttempts := opts.MaxAttempts
+	if maxAttempts &lt;= 0 {
+		maxAttempts = 3
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	rows, err := queued(ctx, db)
+	if err != nil {
+		return Report{}, err
+	}
+	var report Report
+	for _, r := range rows {
+		if err := proposals.Transition(ctx, db, r.proposalID, []proposals.Status{proposals.Approved}, proposals.Executing, proposals.Fields{}, now()); err != nil {
+			return report, err
+		}
+		for attempt := r.attempts + 1; ; attempt++ {
+			remoteID, sendErr := sender.Send(ctx, Message{IdempotencyKey: r.key, Target: r.target, Body: r.body})
+			if sendErr == nil {
+				err := store.InTx(ctx, db, func(tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, "UPDATE outbox SET status = 'sent', attempts = ?, remote_id = ?, sent_at = ? WHERE idempotency_key = ?",
+						attempt, remoteID, now().UnixMilli(), r.key)
+					if err != nil {
+						return err
+					}
+					return proposals.Transition(ctx, tx, r.proposalID, []proposals.Status{proposals.Executing}, proposals.Done, proposals.Fields{}, now())
+				})
+				if err != nil {
+					return report, err
+				}
+				report.Sent++
+				break
+			}
+			msg := sendErr.Error()
+			if _, err := db.ExecContext(ctx, "UPDATE outbox SET attempts = ?, last_error = ? WHERE idempotency_key = ?", attempt, msg, r.key); err != nil {
+				return report, err
+			}
+			if attempt &gt;= maxAttempts {
+				err := store.InTx(ctx, db, func(tx *sql.Tx) error {
+					if _, err := tx.ExecContext(ctx, "UPDATE outbox SET status = 'failed' WHERE idempotency_key = ?", r.key); err != nil {
+						return err
+					}
+					failure := fmt.Sprintf("发送失败 %d 次：%s", attempt, msg)
+					return proposals.Transition(ctx, tx, r.proposalID, []proposals.Status{proposals.Executing}, proposals.Failed, proposals.Fields{Error: &amp;failure}, now())
+				})
+				if err != nil {
+					return report, err
+				}
+				report.Failed++
+				break
+			}
+			// 指数退避；用户叫停就不再等，提案停在 executing，下次启动由 RecoverInterrupted 退回待审批
+			select {
+			case &lt;-time.After(200 * time.Millisecond &lt;&lt; (attempt - 1)):
+			case &lt;-ctx.Done():
+				return report, ctx.Err()
+			}
+		}
+	}
+	return report, nil
+}
+
+func queued(ctx context.Context, db *sql.DB) ([]row, error) {
+	rs, err := db.QueryContext(ctx, "SELECT idempotency_key, proposal_id, target, body, attempts FROM outbox WHERE status = 'queued' ORDER BY created_at")
+	if err != nil {
+		return nil, err
+	}
+	defer rs.Close()
+	var out []row
+	for rs.Next() {
+		var r row
+		if err := rs.Scan(&amp;r.key, &amp;r.proposalID, &amp;r.target, &amp;r.body, &amp;r.attempts); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rs.Err()
+}
+</code></pre>
 
 <h3>第 5 步：模拟外部服务与真实发送器</h3>
 <p>测试用的 <code>FakeMessageApi</code> 实现了"按幂等键去重"，还能模拟两种最难缠的故障：前几次直接失败；以及"其实发出去了，但响应在路上丢了"。后者是分布式系统里最经典的陷阱：你以为失败了，重试一次，对方就收到两条。</p>
@@ -433,6 +998,61 @@ export class FakeMessageApi implements Sender {
     }
     return { remoteId };
   }
+}
+</code></pre>
+<pre data-title="outbox/fakeapi.go"><code class="lang-go">
+package outbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+)
+
+// DeliveredMessage 是对方实际收到的一条消息。
+type DeliveredMessage struct {
+	Target, Body, RemoteID string
+}
+
+// FakeMessageAPI 模拟一个支持幂等键的外部消息服务：同一个键只投递一次，重复请求返回第一次的结果。
+// 还能模拟两种故障：前 FailNext 次直接失败；"其实发出去了，但响应在路上丢了"（LoseResponseNext）。
+type FakeMessageAPI struct {
+	mu               sync.Mutex
+	delivered        []DeliveredMessage
+	byKey            map[string]string
+	FailNext         int
+	LoseResponseNext int
+}
+
+func (a *FakeMessageAPI) Send(_ context.Context, msg Message) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.FailNext &gt; 0 {
+		a.FailNext--
+		return "", errors.New("503 Service Unavailable")
+	}
+	if a.byKey == nil {
+		a.byKey = map[string]string{}
+	}
+	remoteID, ok := a.byKey[msg.IdempotencyKey]
+	if !ok {
+		remoteID = fmt.Sprintf("m%d", len(a.delivered)+1)
+		a.byKey[msg.IdempotencyKey] = remoteID
+		a.delivered = append(a.delivered, DeliveredMessage{Target: msg.Target, Body: msg.Body, RemoteID: remoteID})
+	}
+	if a.LoseResponseNext &gt; 0 {
+		a.LoseResponseNext--
+		return "", errors.New("连接超时（对方其实已经收到）")
+	}
+	return remoteID, nil
+}
+
+// Delivered 返回对方实际收到的消息（副本）。
+func (a *FakeMessageAPI) Delivered() []DeliveredMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]DeliveredMessage(nil), a.delivered...)
 }
 </code></pre>
 <p>命令行默认用 <code>JsonlSender</code> 把消息写进本地文件；设置了 <code>SEND_WEBHOOK_URL</code> 就改用 <code>WebhookSender</code>，幂等键放在 <code>Idempotency-Key</code> 请求头里——这是支付等行业通行的做法，接收方按这个头去重。</p>
@@ -469,6 +1089,101 @@ export class WebhookSender implements Sender {
     const data = (await res.json().catch(() =&gt; ({}))) as { id?: string };
     return { remoteId: data.id ?? msg.idempotencyKey };
   }
+}
+</code></pre>
+<pre data-title="outbox/senders.go"><code class="lang-go">
+package outbox
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"time"
+)
+
+// JSONLSender 是本地演示用的发送器：把"发出去的消息"追加到一个 JSONL 文件，按幂等键去重。
+type JSONLSender struct{ Path string }
+
+type sentLine struct {
+	Key      string `json:"key"`
+	RemoteID string `json:"remoteId"`
+	Target   string `json:"target"`
+	Body     string `json:"body"`
+	At       string `json:"at"`
+}
+
+func (s JSONLSender) Send(_ context.Context, msg Message) (string, error) {
+	f, err := os.OpenFile(s.Path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	count := 0
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		if len(bytes.TrimSpace(sc.Bytes())) == 0 {
+			continue
+		}
+		count++
+		var l sentLine
+		if err := json.Unmarshal(sc.Bytes(), &amp;l); err != nil {
+			return "", fmt.Errorf("%s 第 %d 行不是合法 JSON：%w", s.Path, count, err)
+		}
+		if l.Key == msg.IdempotencyKey {
+			return l.RemoteID, nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", err
+	}
+	remoteID := fmt.Sprintf("local-%d", count+1)
+	line, err := json.Marshal(sentLine{Key: msg.IdempotencyKey, RemoteID: remoteID, Target: msg.Target, Body: msg.Body, At: time.Now().Format(time.RFC3339)})
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return "", err
+	}
+	return remoteID, nil
+}
+
+// WebhookSender 接真实服务：POST 到一个 webhook（自动化平台、内部网关等），幂等键放在 Idempotency-Key 头里。
+type WebhookSender struct{ URL string }
+
+func (s WebhookSender) Send(ctx context.Context, msg Message) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	payload, err := json.Marshal(map[string]string{"target": msg.Target, "text": msg.Body})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", msg.IdempotencyKey)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	if res.StatusCode &lt; 200 || res.StatusCode &gt; 299 {
+		return "", fmt.Errorf("webhook 返回 %d", res.StatusCode)
+	}
+	// 对方不一定返回 JSON、也不一定带消息 id，没有就用幂等键代替
+	var data struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&amp;data)
+	if data.ID == "" {
+		return msg.IdempotencyKey, nil
+	}
+	return data.ID, nil
 }
 </code></pre>
 
@@ -523,6 +1238,121 @@ export function decide(
 }
 
 const inQuietHours = (h: number, q: { start: number; end: number }) =&gt; (q.start &lt;= q.end ? h &gt;= q.start &amp;&amp; h &lt; q.end : h &gt;= q.start || h &lt; q.end);
+</code></pre>
+<pre data-title="policy/policy.go"><code class="lang-go">
+// Package policy 是策略层：决定一条新提案是等人批准（suggest），还是可以自动批准（auto）。
+// 默认一切 suggest；auto 必须按对象显式开启，而且每条护栏都要通过。
+package policy
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"agentlab/store"
+)
+
+type Mode string
+
+const (
+	Off     Mode = "off"
+	Suggest Mode = "suggest"
+	Auto    Mode = "auto"
+)
+
+// QuietHours 是本地时间的小时区间 [Start, End)，支持跨午夜，如 {22, 8}。
+type QuietHours struct{ Start, End int }
+
+type Policy struct {
+	Modes          map[string]Mode // 按发送对象设置；没设置的用 DefaultMode
+	DefaultMode    Mode
+	MinConfidence  float64
+	MaxAutoPerHour int
+	DenyKeywords   []string
+	QuietHours     *QuietHours // nil 表示不设静默时段
+}
+
+// Default 返回最保守的默认策略。每次返回新值，调用方改了也不会影响别人。
+func Default() Policy {
+	return Policy{
+		Modes:          map[string]Mode{},
+		DefaultMode:    Suggest,
+		MinConfidence:  0.85,
+		MaxAutoPerHour: 3,
+		DenyKeywords:   []string{"合同", "报价", "付款", "薪资", "密码", "离职", "法务"},
+		QuietHours:     &amp;QuietHours{Start: 22, End: 8},
+	}
+}
+
+type Action string
+
+const (
+	ActionDrop    Action = "drop"
+	ActionPending Action = "pending"
+	ActionAuto    Action = "auto"
+)
+
+// Decision 记下判断理由：退回人工审批时，人要知道是哪条护栏没过。
+type Decision struct {
+	Action  Action
+	Reasons []string
+}
+
+// Candidate 是待判断的一条提案。SourceText 是它依据的原文，敏感词也要在原文里查。
+type Candidate struct {
+	Target     string
+	Body       string
+	Confidence float64
+	SourceText string
+}
+
+func Decide(ctx context.Context, db store.DBTX, p Policy, c Candidate, now time.Time) (Decision, error) {
+	mode, ok := p.Modes[c.Target]
+	if !ok {
+		mode = p.DefaultMode
+	}
+	switch mode {
+	case Off:
+		return Decision{ActionDrop, []string{"该对象已关闭"}}, nil
+	case Suggest:
+		return Decision{ActionPending, []string{"该对象需要人工审批"}}, nil
+	}
+
+	var reasons []string
+	if c.Confidence &lt; p.MinConfidence {
+		reasons = append(reasons, fmt.Sprintf("置信度 %g 低于 %g", c.Confidence, p.MinConfidence))
+	}
+	for _, k := range p.DenyKeywords {
+		if strings.Contains(c.Body, k) || strings.Contains(c.SourceText, k) {
+			reasons = append(reasons, fmt.Sprintf("命中敏感词「%s」", k))
+			break
+		}
+	}
+	var n int
+	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM proposals WHERE target = ? AND auto_approved = 1 AND created_at &gt; ?",
+		c.Target, now.Add(-time.Hour).UnixMilli()).Scan(&amp;n)
+	if err != nil {
+		return Decision{}, err
+	}
+	if n &gt;= p.MaxAutoPerHour {
+		reasons = append(reasons, fmt.Sprintf("近 1 小时已自动发送 %d 条", n))
+	}
+	if q := p.QuietHours; q != nil &amp;&amp; q.contains(now.Hour()) {
+		reasons = append(reasons, "静默时段")
+	}
+	if len(reasons) &gt; 0 {
+		return Decision{ActionPending, reasons}, nil
+	}
+	return Decision{ActionAuto, []string{"全部护栏通过"}}, nil
+}
+
+func (q QuietHours) contains(h int) bool {
+	if q.Start &lt;= q.End {
+		return h &gt;= q.Start &amp;&amp; h &lt; q.End
+	}
+	return h &gt;= q.Start || h &lt; q.End
+}
 </code></pre>
 <div class="callout warn"><b>护栏不是安全边界</b><p>敏感词、置信度、频率上限能挡住"明显不该自动发"的情况，但挡不住精心构造的提示注入。真正的边界是：自动批准只对低风险的对象和动作开放，并且发出后能撤回、能追责（第 8、9 章）。</p></div>
 
@@ -609,6 +1439,226 @@ try {
   process.exitCode = 1;
 } finally {
   db.close();
+}
+</code></pre>
+<pre data-title="cmd/cli/main.go"><code class="lang-go">
+// 提案与审批的命令行：go run ./cmd/cli &lt;命令&gt;
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"agentlab/model/openai"
+	"agentlab/outbox"
+	"agentlab/policy"
+	"agentlab/proposals"
+	"agentlab/store"
+	"agentlab/triage"
+)
+
+const help = `用法：go run ./cmd/cli &lt;命令&gt;
+  triage &lt;tickets.json&gt;          分诊工单，需要回复的生成提案（按策略决定是否自动批准）
+  list [--status pending]        列出提案
+  show &lt;id&gt;                      查看一条提案
+  approve &lt;id&gt; [--edit 新正文]    批准（可改写后批准）
+  reject &lt;id&gt; --reason 理由       拒绝
+  send                           把发件箱里排队的消息发出去
+  expire                         作废过期的待审批提案`
+
+func main() {
+	if err := run(context.Background(), os.Args[1:]); err != nil {
+		if errors.Is(err, proposals.ErrConflict) {
+			fmt.Fprintln(os.Stderr, "✗", err)
+		} else {
+			fmt.Fprintln(os.Stderr, "错误：", err)
+		}
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("cli", flag.ContinueOnError)
+	status := fs.String("status", "", "只列出这个状态的提案")
+	edit := fs.String("edit", "", "改写后的正文")
+	reason := fs.String("reason", "", "拒绝理由")
+	positionals, err := parseInterleaved(fs, args)
+	if err != nil {
+		return err
+	}
+	command, arg := at(positionals, 0), at(positionals, 1)
+
+	dbPath := os.Getenv("AGENT_LAB_DB")
+	if dbPath == "" {
+		dbPath = "agent-lab.db"
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	recovered, err := proposals.RecoverInterrupted(ctx, db, time.Now())
+	if err != nil {
+		return err
+	}
+	if recovered &gt; 0 {
+		fmt.Printf("⚠ 有 %d 条提案在上次发送时中断，已退回待审批\n", recovered)
+	}
+	var sender outbox.Sender = outbox.JSONLSender{Path: "sent.jsonl"}
+	if url := os.Getenv("SEND_WEBHOOK_URL"); url != "" {
+		sender = outbox.WebhookSender{URL: url}
+	}
+
+	switch command {
+	case "triage":
+		if arg == "" {
+			return errors.New("缺少 tickets.json")
+		}
+		return triageToProposals(ctx, db, arg)
+	case "list":
+		list, err := proposals.List(ctx, db, proposals.Status(*status))
+		if err != nil {
+			return err
+		}
+		for _, p := range list {
+			body := p.Body
+			if p.FinalBody != nil {
+				body = *p.FinalBody
+			}
+			if r := []rune(body); len(r) &gt; 40 {
+				body = string(r[:40])
+			}
+			fmt.Printf("%s  %-9s %s  %s\n", p.ID, p.Status, p.Target, strings.ReplaceAll(body, "\n", " "))
+		}
+	case "show":
+		p, err := proposals.Get(ctx, db, arg)
+		if errors.Is(err, sql.ErrNoRows) {
+			fmt.Println("没有这条提案")
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		out, _ := json.MarshalIndent(p, "", "  ")
+		fmt.Println(string(out))
+	case "approve":
+		if err := proposals.Approve(ctx, db, arg, proposals.ApproveOptions{EditedBody: *edit}, time.Now()); err != nil {
+			return err
+		}
+		fmt.Printf("已批准 %s，执行 send 发出\n", arg)
+	case "reject":
+		if *reason == "" {
+			return errors.New("拒绝时请写 --reason，它是改进提示词最好的材料")
+		}
+		if err := proposals.Reject(ctx, db, arg, *reason, time.Now()); err != nil {
+			return err
+		}
+		fmt.Printf("已拒绝 %s\n", arg)
+	case "send":
+		report, err := outbox.Drain(ctx, db, sender, outbox.Options{})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("已发出 %d 条，失败 %d 条\n", report.Sent, report.Failed)
+	case "expire":
+		n, err := proposals.ExpireStale(ctx, db, time.Now())
+		if err != nil {
+			return err
+		}
+		fmt.Printf("作废 %d 条\n", n)
+	default:
+		fmt.Println(help)
+	}
+	return nil
+}
+
+// triageToProposals 把 P2 的结果接进来：需要追问的生成追问提案，需要回复的生成回复提案，交给策略层决定是否自动批准。
+func triageToProposals(ctx context.Context, db *sql.DB, file string) error {
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	var tickets []triage.Ticket
+	if err := json.Unmarshal(raw, &amp;tickets); err != nil {
+		return fmt.Errorf("%s 不是合法的工单列表：%w", file, err)
+	}
+	m, err := openai.FromEnv()
+	if err != nil {
+		return err
+	}
+	results, err := triage.Batch(ctx, m, tickets, triage.BatchOptions{})
+	if err != nil {
+		return err
+	}
+	for _, r := range results {
+		if !r.OK {
+			fmt.Printf("✗ %s 分析失败：%s\n", r.Ticket.ID, r.Err)
+			continue
+		}
+		body := ""
+		if r.Route.Action == "clarify" {
+			body = strings.Join(r.Analysis.MissingInfo, "\n")
+		} else if r.Analysis.ReplyDraft != nil {
+			body = *r.Analysis.ReplyDraft
+		}
+		if body == "" || r.Route.Action == "archive" {
+			continue
+		}
+		now := time.Now()
+		d, err := policy.Decide(ctx, db, policy.Default(), policy.Candidate{
+			Target: r.Ticket.From, Body: body, Confidence: r.Analysis.Confidence, SourceText: r.Ticket.Body,
+		}, now)
+		if err != nil {
+			return err
+		}
+		if d.Action == policy.ActionDrop {
+			continue
+		}
+		p, err := proposals.Create(ctx, db, proposals.Draft{
+			Kind: "reply", Target: r.Ticket.From, Body: body, Confidence: r.Analysis.Confidence, SourceRef: r.Ticket.ID,
+		}, now)
+		if err != nil {
+			return err
+		}
+		label := "• 待审批"
+		if d.Action == policy.ActionAuto {
+			if err := proposals.Approve(ctx, db, p.ID, proposals.ApproveOptions{Auto: true}, now); err != nil {
+				return err
+			}
+			label = "⚡ 自动批准"
+		}
+		fmt.Printf("%s %s → %s（%s）\n", label, p.ID, p.Target, strings.Join(d.Reasons, "；"))
+	}
+	return nil
+}
+
+// Go 的 flag 遇到第一个位置参数就停止解析；这里让 "approve &lt;id&gt; --edit 新正文" 这种写法也能用。
+func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positionals []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			return positionals, nil
+		}
+		positionals = append(positionals, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
+func at(s []string, i int) string {
+	if i &lt; len(s) {
+		return s[i]
+	}
+	return ""
 }
 </code></pre>
 
@@ -720,6 +1770,227 @@ describe('策略', () =&gt; {
     expect(decide(db, auto, { target: '同事甲', body: '收到', confidence: 0.95, sourceText: '' }, at10).action).toBe('pending');
   });
 });
+</code></pre>
+<pre data-title="outbox/approval_test.go"><code class="lang-go">
+package outbox_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"agentlab/outbox"
+	"agentlab/policy"
+	"agentlab/proposals"
+	"agentlab/store"
+)
+
+var ctx = context.Background()
+
+func setup(t *testing.T) (*sql.DB, proposals.Proposal, *outbox.FakeMessageAPI) {
+	t.Helper()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	p, err := proposals.Create(ctx, db, proposals.Draft{Kind: "reply", Target: "同事甲", Body: "收到，下午给你。", Confidence: 0.9, SourceRef: "t1"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db, p, &amp;outbox.FakeMessageAPI{}
+}
+
+func approve(t *testing.T, db *sql.DB, id string, opts proposals.ApproveOptions) {
+	t.Helper()
+	if err := proposals.Approve(ctx, db, id, opts, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func drain(t *testing.T, db *sql.DB, api outbox.Sender, maxAttempts int) outbox.Report {
+	t.Helper()
+	r, err := outbox.Drain(ctx, db, api, outbox.Options{MaxAttempts: maxAttempts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func status(t *testing.T, db *sql.DB, id string) proposals.Status {
+	t.Helper()
+	p, err := proposals.Get(ctx, db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.Status
+}
+
+func expectDelivered(t *testing.T, api *outbox.FakeMessageAPI, n int) {
+	t.Helper()
+	if got := len(api.Delivered()); got != n {
+		t.Fatalf("对方收到 %d 条，期望 %d 条", got, n)
+	}
+}
+
+// 拦：状态检查缺失或幂等键随机生成，导致重复发送
+func TestApproveTwiceSendsOnce(t *testing.T) {
+	db, p, api := setup(t)
+	approve(t, db, p.ID, proposals.ApproveOptions{})
+	if err := proposals.Approve(ctx, db, p.ID, proposals.ApproveOptions{}, time.Now()); !errors.Is(err, proposals.ErrConflict) {
+		t.Fatalf("第二次批准应该冲突，得到 %v", err)
+	}
+	drain(t, db, api, 0)
+	drain(t, db, api, 0)
+	expectDelivered(t, api, 1)
+	if s := status(t, db, p.ID); s != proposals.Done {
+		t.Fatalf("状态是 %s", s)
+	}
+}
+
+// 拦：发出去的是模型的原稿，而不是人改过的版本
+func TestEditedBodyIsSent(t *testing.T) {
+	db, p, api := setup(t)
+	approve(t, db, p.ID, proposals.ApproveOptions{EditedBody: "收到，3 点前给你。"})
+	drain(t, db, api, 0)
+	if got := api.Delivered()[0].Body; got != "收到，3 点前给你。" {
+		t.Fatalf("发出的是 %q", got)
+	}
+}
+
+// 拦：一次网络抖动就让提案失败
+func TestTransientFailuresAreRetried(t *testing.T) {
+	db, p, api := setup(t)
+	api.FailNext = 2
+	approve(t, db, p.ID, proposals.ApproveOptions{})
+	if r := drain(t, db, api, 3); r != (outbox.Report{Sent: 1, Failed: 0}) {
+		t.Fatalf("得到 %+v", r)
+	}
+	expectDelivered(t, api, 1)
+}
+
+// 拦："其实已送达"的消息因为重试被发了两遍
+func TestLostResponseIsDeduplicatedByKey(t *testing.T) {
+	db, p, api := setup(t)
+	api.LoseResponseNext = 1
+	approve(t, db, p.ID, proposals.ApproveOptions{})
+	drain(t, db, api, 0)
+	expectDelivered(t, api, 1)
+	if s := status(t, db, p.ID); s != proposals.Done {
+		t.Fatalf("状态是 %s", s)
+	}
+}
+
+// 拦：失败的提案卡死，人无法重新处理
+func TestFailedCanBeApprovedAgain(t *testing.T) {
+	db, p, api := setup(t)
+	api.FailNext = 5
+	approve(t, db, p.ID, proposals.ApproveOptions{})
+	if r := drain(t, db, api, 2); r != (outbox.Report{Sent: 0, Failed: 1}) {
+		t.Fatalf("得到 %+v", r)
+	}
+	if s := status(t, db, p.ID); s != proposals.Failed {
+		t.Fatalf("状态是 %s", s)
+	}
+	api.FailNext = 0
+	approve(t, db, p.ID, proposals.ApproveOptions{})
+	drain(t, db, api, 0)
+	expectDelivered(t, api, 1)
+}
+
+// 拦：重启后自动重发"可能已经发过"的消息，或者提案永远卡在 executing
+func TestCrashWhileSendingRecoversWithoutDuplicate(t *testing.T) {
+	db, p, api := setup(t)
+	approve(t, db, p.ID, proposals.ApproveOptions{})
+	// 模拟：对方已经收到，但我们还没来得及把状态写成 done 进程就退出了
+	var key string
+	if err := db.QueryRowContext(ctx, "SELECT idempotency_key FROM outbox").Scan(&amp;key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Send(ctx, outbox.Message{IdempotencyKey: key, Target: p.Target, Body: p.Body}); err != nil {
+		t.Fatal(err)
+	}
+	if err := proposals.Transition(ctx, db, p.ID, []proposals.Status{proposals.Approved}, proposals.Executing, proposals.Fields{}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := proposals.RecoverInterrupted(ctx, db, time.Now()); err != nil || n != 1 {
+		t.Fatalf("恢复了 %d 条，%v", n, err)
+	}
+	if s := status(t, db, p.ID); s != proposals.Pending {
+		t.Fatalf("状态是 %s", s)
+	}
+	approve(t, db, p.ID, proposals.ApproveOptions{})
+	drain(t, db, api, 0)
+	expectDelivered(t, api, 1)
+}
+
+// 拦：状态机允许了不该有的箭头
+func TestRejectedCannotBeApproved(t *testing.T) {
+	db, p, _ := setup(t)
+	if err := proposals.Reject(ctx, db, p.ID, "语气太随意", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := proposals.Approve(ctx, db, p.ID, proposals.ApproveOptions{}, time.Now()); !errors.Is(err, proposals.ErrConflict) {
+		t.Fatalf("应该冲突，得到 %v", err)
+	}
+}
+
+var at10 = time.Date(2026, 11, 25, 10, 0, 0, 0, time.Local)
+
+func autoFor(target string) policy.Policy {
+	p := policy.Default()
+	p.Modes[target] = policy.Auto
+	return p
+}
+
+func decide(t *testing.T, db *sql.DB, p policy.Policy, c policy.Candidate) policy.Decision {
+	t.Helper()
+	d, err := policy.Decide(ctx, db, p, c, at10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// 拦：策略在没有显式授权时自动放行
+func TestPolicyDefaultsToHumanApproval(t *testing.T) {
+	db, _, _ := setup(t)
+	d := decide(t, db, policy.Default(), policy.Candidate{Target: "同事乙", Body: "好的", Confidence: 0.99})
+	if d.Action != policy.ActionPending {
+		t.Fatalf("得到 %+v", d)
+	}
+}
+
+// 拦：护栏被绕过——原文里的敏感词没查
+func TestPolicyDenyKeywordFallsBackToHuman(t *testing.T) {
+	db, _, _ := setup(t)
+	d := decide(t, db, autoFor("同事甲"), policy.Candidate{Target: "同事甲", Body: "好的", Confidence: 0.95, SourceText: "合同今天能签吗"})
+	if d.Action != policy.ActionPending || !strings.Contains(strings.Join(d.Reasons, ","), "合同") {
+		t.Fatalf("得到 %+v", d)
+	}
+}
+
+// 拦：护栏被绕过——自动发送没有频率上限
+func TestPolicyHourlyCapFallsBackToHuman(t *testing.T) {
+	db, _, _ := setup(t)
+	for i := range 3 {
+		p, err := proposals.Create(ctx, db, proposals.Draft{Kind: "reply", Target: "同事甲", Body: "收到", Confidence: 0.95, SourceRef: fmt.Sprintf("s%d", i)}, at10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := proposals.Approve(ctx, db, p.ID, proposals.ApproveOptions{Auto: true}, at10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := decide(t, db, autoFor("同事甲"), policy.Candidate{Target: "同事甲", Body: "收到", Confidence: 0.95})
+	if d.Action != policy.ActionPending {
+		t.Fatalf("得到 %+v", d)
+	}
+}
 </code></pre>
 <table>
 <tr><th>测试</th><th>拦的是</th></tr>

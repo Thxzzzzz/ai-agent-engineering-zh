@@ -119,6 +119,85 @@ export const TicketAnalysis = z.strictObject({
 });
 export type TicketAnalysis = z.infer&lt;typeof TicketAnalysis&gt;;
 </code></pre>
+<pre data-title="triage/analysis.go"><code class="lang-go">
+// Package triage 是 P2 的工单分诊管线：模型判断工单是什么，代码决定分到哪、下一步做什么。
+package triage
+
+import (
+	"github.com/google/jsonschema-go/jsonschema"
+
+	"agentlab/schema"
+)
+
+// Ticket 是送进模型的原始工单。Channel 取 email / chat / form。
+type Ticket struct {
+	ID         string `json:"id"`
+	From       string `json:"from"`
+	Channel    string `json:"channel"`
+	Subject    string `json:"subject"`
+	Body       string `json:"body"`
+	ReceivedAt string `json:"receivedAt"`
+}
+
+type (
+	Category string
+	Urgency  string
+	Owner    string
+)
+
+const (
+	CategoryBug      Category = "bug"
+	CategoryRequest  Category = "request"
+	CategoryQuestion Category = "question"
+	CategoryAccess   Category = "access"
+	CategoryOther    Category = "other"
+
+	UrgencyLow      Urgency = "low"
+	UrgencyNormal   Urgency = "normal"
+	UrgencyHigh     Urgency = "high"
+	UrgencyCritical Urgency = "critical"
+
+	OwnerMe        Owner = "me"
+	OwnerRequester Owner = "requester"
+	OwnerUnknown   Owner = "unknown"
+)
+
+// TicketAnalysis 是给模型填的结构。字段全部必填、不允许多余字段；"可以没有"用指针（null），兼容各家 strict 模式。
+// jsonschema 标签是字段说明，会进 JSON Schema 发给模型，相当于写在合同里的条款。
+type TicketAnalysis struct {
+	Summary     string   `json:"summary" jsonschema:"一句话摘要，不超过 60 字"`
+	Category    Category `json:"category" jsonschema:"故障 / 需求 / 咨询 / 权限申请 / 其他"`
+	Urgency     Urgency  `json:"urgency" jsonschema:"critical 仅用于影响多人且无法绕过的问题"`
+	NeedsReply  bool     `json:"needs_reply" jsonschema:"对方是否在等我们答复"`
+	Todos       []Todo   `json:"todos"`
+	MissingInfo []string `json:"missing_info" jsonschema:"推进这件事还缺的信息，每条写成可以直接发出去的问题；不缺就是空数组"`
+	ReplyDraft  *string  `json:"reply_draft" jsonschema:"needs_reply 为 true 时的回复草稿；否则为 null"`
+	Confidence  float64  `json:"confidence" jsonschema:"你对以上判断整体的把握，0 到 1"`
+}
+
+type Todo struct {
+	Title string  `json:"title" jsonschema:"动词开头的一句话"`
+	Owner Owner   `json:"owner"`
+	Due   *string `json:"due" jsonschema:"YYYY-MM-DD；原文没提到期限就是 null，不要猜"`
+}
+
+// AnalysisSchema 由上面的 struct 推导，再补上 Go 类型表达不了的约束：枚举和取值范围。
+var AnalysisSchema = schema.For[TicketAnalysis](func(s *jsonschema.Schema) {
+	s.Properties["category"].Enum = enum(CategoryBug, CategoryRequest, CategoryQuestion, CategoryAccess, CategoryOther)
+	s.Properties["urgency"].Enum = enum(UrgencyLow, UrgencyNormal, UrgencyHigh, UrgencyCritical)
+	s.Properties["todos"].Items.Properties["owner"].Enum = enum(OwnerMe, OwnerRequester, OwnerUnknown)
+	s.Properties["confidence"].Minimum = jsonschema.Ptr(0.0)
+	s.Properties["confidence"].Maximum = jsonschema.Ptr(1.0)
+})
+
+func enum[T ~string](values ...T) []any {
+	out := make([]any, len(values))
+	for i, v := range values {
+		out[i] = string(v)
+	}
+	return out
+}
+</code></pre>
 <div class="callout warn"><b>数值约束不是每家都认</b><p><code>confidence</code> 上的 <code>.min(0).max(1)</code> 会生成 <code>minimum</code>/<code>maximum</code>。OpenAI 的 strict 模式支持一部分约束；Anthropic 的结构化输出明确不支持数值和长度约束。我们的适配器没有开 strict，所以这些约束只作为说明发给模型，真正的把关在本地 zod 校验。如果你要开厂商的 strict 模式，先查清它支持的 schema 子集。</p></div>
 
 <h3>第 2 步：结构化输出 <code>src/structured.ts</code></h3>
@@ -194,6 +273,111 @@ export async function completeStructured&lt;S extends z.ZodType&gt;(
   throw new StructuredOutputError(`${maxAttempts} 次尝试后仍未得到合法结果`, 'invalid', maxAttempts, usage);
 }
 </code></pre>
+<pre data-title="structured/structured.go"><code class="lang-go">
+// Package structured 是结构化输出的统一入口，P2 之后的项目都经它调用模型拿结构化结果。
+package structured
+
+import (
+	"context"
+	"fmt"
+
+	"agentlab/model"
+	"agentlab/schema"
+)
+
+type Request[T any] struct {
+	Schema          *schema.Schema[T]
+	System          string
+	User            string
+	ToolName        string // 空表示 emit_result
+	ToolDescription string // 空表示"提交最终结果。"
+	MaxAttempts     int    // 0 表示默认 3
+}
+
+type Result[T any] struct {
+	Value    T
+	Usage    model.Usage
+	Attempts int
+}
+
+// Failure 是失败原因的分类：上层的处理方式不同——拒答可能要换个问法，截断要调参数，不合法要改 schema 或提示词。
+type Failure string
+
+const (
+	FailRefusal   Failure = "refusal"
+	FailMaxTokens Failure = "max_tokens"
+	FailInvalid   Failure = "invalid"
+)
+
+// Error 带着失败原因和已花掉的用量：失败的调用同样要记账。
+type Error struct {
+	Msg      string
+	Reason   Failure
+	Attempts int
+	Usage    model.Usage
+}
+
+func (e *Error) Error() string { return e.Msg }
+
+// Complete 只给模型一个工具 emit_result，参数就是我们要的结构。
+// 不合法就把校验错误回灌、让模型改，最多 MaxAttempts 次；拒答和截断重试也没用，直接报错。
+// 网络、鉴权这类错误原样返回，不是 *Error。
+func Complete[T any](ctx context.Context, m model.Model, req Request[T]) (Result[T], error) {
+	toolName := req.ToolName
+	if toolName == "" {
+		toolName = "emit_result"
+	}
+	description := req.ToolDescription
+	if description == "" {
+		description = "提交最终结果。"
+	}
+	maxAttempts := req.MaxAttempts
+	if maxAttempts &lt;= 0 {
+		maxAttempts = 3
+	}
+	tool := model.ToolSpec{Name: toolName, Description: description, InputSchema: req.Schema.JSON()}
+	messages := []model.Message{
+		{Role: model.RoleSystem, Content: fmt.Sprintf("%s\n\n必须且只能通过调用 %s 工具提交结果，不要输出其他文字。", req.System, toolName)},
+		{Role: model.RoleUser, Content: req.User},
+	}
+	var usage model.Usage
+
+	for attempt := 1; attempt &lt;= maxAttempts; attempt++ {
+		reply, err := m.Generate(ctx, model.GenerateRequest{Messages: messages, Tools: []model.ToolSpec{tool}})
+		if err != nil {
+			return Result[T]{}, err
+		}
+		usage = usage.Add(reply.Usage)
+		switch reply.StopReason {
+		case model.StopRefusal:
+			return Result[T]{}, &amp;Error{Msg: "模型拒绝输出", Reason: FailRefusal, Attempts: attempt, Usage: usage}
+		case model.StopMaxTokens:
+			return Result[T]{}, &amp;Error{Msg: "输出被截断：调大 max_tokens，或让 schema 少要一些内容", Reason: FailMaxTokens, Attempts: attempt, Usage: usage}
+		}
+		messages = append(messages, model.Message{Role: model.RoleAssistant, Content: reply.Content, ToolCalls: reply.ToolCalls})
+
+		if len(reply.ToolCalls) == 0 {
+			messages = append(messages, model.Message{Role: model.RoleUser, Content: fmt.Sprintf("你没有调用 %s。请调用它提交结果。", toolName)})
+			continue
+		}
+		// 回灌时每个 tool_call 都要回应：模型偶尔会同时调用别的工具名，也要给它一条错误结果，否则下一次请求会被拒
+		answered := false
+		for _, c := range reply.ToolCalls {
+			content := "只能调用 " + toolName
+			if c.Name == toolName &amp;&amp; !answered {
+				answered = true
+				value, err := req.Schema.Parse(c.Args)
+				if err == nil {
+					return Result[T]{Value: value, Usage: usage, Attempts: attempt}, nil
+				}
+				content = fmt.Sprintf("结果不符合要求，请修正后重新调用 %s：\n%v", toolName, err)
+			}
+			messages = append(messages, model.Message{Role: model.RoleTool, ToolCallID: c.ID, IsError: true, Content: content})
+		}
+	}
+	return Result[T]{}, &amp;Error{Msg: fmt.Sprintf("%d 次尝试后仍未得到合法结果", maxAttempts), Reason: FailInvalid, Attempts: maxAttempts, Usage: usage}
+}
+</code></pre>
 <ul>
   <li><strong>回灌时每个 tool_call 都要回应</strong>：模型偶尔会同时调用别的工具名（幻觉），也要给它一条错误结果，否则下一次请求会被拒。</li>
   <li><strong>用量跨次累加</strong>：重试花的钱也是钱。<code>StructuredOutputError</code> 也带着 usage，失败的调用同样要记账。</li>
@@ -234,6 +418,64 @@ export function render(prompt: Prompt, vars: Record&lt;string, string&gt;): stri
     if (value === undefined) throw new Error(`提示词 ${prompt.name} 缺少变量 ${key}`);
     return value;
   });
+}
+</code></pre>
+<pre data-title="prompts/prompts.go"><code class="lang-go">
+// Package prompts 管理提示词文件。提示词放在本目录的 *.md 里，编译时嵌进程序，测试和命令行不依赖当前目录。
+// 第一行 &lt;!-- 名字@版本 --&gt; 标明版本；每次调用都记下版本，评测和回溯时才对得上。
+package prompts
+
+import (
+	"embed"
+	"fmt"
+	"regexp"
+	"strconv"
+)
+
+//go:embed *.md
+var files embed.FS
+
+type Prompt struct {
+	Name    string
+	Version int
+	Text    string
+}
+
+// Label 是写进每条结果里的"名字@版本"。
+func (p Prompt) Label() string { return fmt.Sprintf("%s@%d", p.Name, p.Version) }
+
+var headRe = regexp.MustCompile(`^&lt;!--\s*([\w-]+)@(\d+)\s*--&gt;\n`)
+
+func Load(name string) (Prompt, error) {
+	raw, err := files.ReadFile(name + ".md")
+	if err != nil {
+		return Prompt{}, fmt.Errorf("没有提示词 %s：%w", name, err)
+	}
+	head := headRe.FindSubmatch(raw)
+	if head == nil || string(head[1]) != name {
+		return Prompt{}, fmt.Errorf("%s.md 第一行必须是 &lt;!-- %s@版本号 --&gt;", name, name)
+	}
+	version, _ := strconv.Atoi(string(head[2]))
+	return Prompt{Name: name, Version: version, Text: string(raw[len(head[0]):])}, nil
+}
+
+var varRe = regexp.MustCompile(`\{\{(\w+)\}\}`)
+
+// Render 做变量替换。会变的内容（如日期）放在提示词末尾，前面不变的部分才能命中提示词缓存。
+func Render(p Prompt, vars map[string]string) (string, error) {
+	var missing string
+	text := varRe.ReplaceAllStringFunc(p.Text, func(m string) string {
+		key := varRe.FindStringSubmatch(m)[1]
+		v, ok := vars[key]
+		if !ok &amp;&amp; missing == "" {
+			missing = key
+		}
+		return v
+	})
+	if missing != "" {
+		return "", fmt.Errorf("提示词 %s 缺少变量 %s", p.Name, missing)
+	}
+	return text, nil
 }
 </code></pre>
 <div class="callout note"><b>会变的内容放最后</b><p>"今天是几号"放在提示词末尾。提示词缓存按前缀匹配：开头哪怕变一个字，后面就全部失效（第 2 章）。把稳定的规则放前面、每次都变的内容放后面，是最便宜的性能优化。</p></div>
@@ -296,6 +538,115 @@ export async function triageBatch(model: Model, tickets: Ticket[], opts: { concu
   return results;
 }
 </code></pre>
+<pre data-title="triage/pipeline.go"><code class="lang-go">
+package triage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"agentlab/model"
+	"agentlab/prompts"
+	"agentlab/structured"
+)
+
+// Route.Queue 取 engineering / it / product / inbox；Route.Action 取 escalate / clarify / reply / archive。
+type Route struct {
+	Queue  string
+	Action string
+}
+
+// Triaged 是一张工单的分诊结果。OK 为 false 时只有 Ticket、Err、Prompt 有意义。
+type Triaged struct {
+	OK       bool
+	Ticket   Ticket
+	Analysis TicketAnalysis
+	Route    Route
+	Prompt   string // 产生这条结果的提示词版本，如 triage@3
+	Usage    model.Usage
+	Attempts int
+	Err      string
+}
+
+// RouteOf 是确定性代码：模型只负责分类，"分到哪、下一步做什么"由规则决定，可测、可审计。顺序就是优先级。
+func RouteOf(a TicketAnalysis) Route {
+	queue := map[Category]string{CategoryBug: "engineering", CategoryAccess: "it", CategoryRequest: "product"}[a.Category]
+	if queue == "" {
+		queue = "inbox"
+	}
+	switch {
+	case a.Urgency == UrgencyCritical:
+		return Route{queue, "escalate"}
+	case len(a.MissingInfo) &gt; 0:
+		return Route{queue, "clarify"}
+	case a.NeedsReply:
+		return Route{queue, "reply"}
+	}
+	return Route{queue, "archive"}
+}
+
+// 工单内容用 &lt;ticket&gt; 标签包起来，和指令明确分开。
+func formatTicket(t Ticket) string {
+	return fmt.Sprintf("&lt;ticket id=\"%s\" channel=\"%s\" from=\"%s\" received=\"%s\"&gt;\n主题：%s\n\n%s\n&lt;/ticket&gt;", t.ID, t.Channel, t.From, t.ReceivedAt, t.Subject, t.Body)
+}
+
+func AnalyzeTicket(ctx context.Context, m model.Model, t Ticket, p prompts.Prompt, today string) (Triaged, error) {
+	system, err := prompts.Render(p, map[string]string{"today": today})
+	if err != nil {
+		return Triaged{}, err
+	}
+	r, err := structured.Complete(ctx, m, structured.Request[TicketAnalysis]{
+		Schema:          AnalysisSchema,
+		System:          system,
+		User:            formatTicket(t),
+		ToolDescription: "提交这张工单的分诊结果。",
+	})
+	var failed *structured.Error
+	if errors.As(err, &amp;failed) {
+		return Triaged{Ticket: t, Err: fmt.Sprintf("%s: %s", failed.Reason, failed.Msg), Prompt: p.Label()}, nil
+	}
+	if err != nil {
+		return Triaged{}, err // 网络、鉴权这类错误交给上层统一处理
+	}
+	return Triaged{OK: true, Ticket: t, Analysis: r.Value, Route: RouteOf(r.Value), Prompt: p.Label(), Usage: r.Usage, Attempts: r.Attempts}, nil
+}
+
+type BatchOptions struct {
+	Concurrency int    // 0 表示默认 4
+	Today       string // 空表示今天（YYYY-MM-DD）
+}
+
+// Batch 并发分诊一批工单（限制并发数），结果顺序与输入一致；单张失败不拖垮整批。
+func Batch(ctx context.Context, m model.Model, tickets []Ticket, opts BatchOptions) ([]Triaged, error) {
+	p, err := prompts.Load("triage")
+	if err != nil {
+		return nil, err
+	}
+	today := opts.Today
+	if today == "" {
+		today = time.Now().Format(time.DateOnly)
+	}
+	limit := opts.Concurrency
+	if limit &lt;= 0 {
+		limit = 4
+	}
+	results := make([]Triaged, len(tickets))
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(limit)
+	for i, t := range tickets {
+		g.Go(func() error {
+			r, err := AnalyzeTicket(ctx, m, t, p, today)
+			results[i] = r
+			return err
+		})
+	}
+	return results, g.Wait()
+}
+</code></pre>
 
 <h3>第 5 步：去抖合批 <code>src/triage/batcher.ts</code></h3>
 <p>这一步是为接入实时消息流准备的（毕业项目会用到）：按来源去抖，安静一段时间或攒满上限才处理。</p>
@@ -336,6 +687,86 @@ export class Batcher&lt;T&gt; {
   }
 }
 </code></pre>
+<pre data-title="triage/batcher.go"><code class="lang-go">
+package triage
+
+import (
+	"sync"
+	"time"
+)
+
+// Batcher 去抖合批：同一个来源（同一个人、同一个会话）连续发来的几条，安静 QuietFor 后或攒满 MaxItems 条时合成一批处理。
+// 人常常把一件事拆成好几条发，逐条分析既浪费又容易误判。onFlush 可能在计时器的 goroutine 里被调用。
+type Batcher[T any] struct {
+	quietFor time.Duration
+	maxItems int
+	onFlush  func(key string, items []T)
+
+	mu      sync.Mutex
+	pending map[string]*batch[T]
+}
+
+type batch[T any] struct {
+	items []T
+	timer *time.Timer
+}
+
+func NewBatcher[T any](quietFor time.Duration, maxItems int, onFlush func(key string, items []T)) *Batcher[T] {
+	return &amp;Batcher[T]{quietFor: quietFor, maxItems: maxItems, onFlush: onFlush, pending: map[string]*batch[T]{}}
+}
+
+func (b *Batcher[T]) Add(key string, item T) {
+	b.mu.Lock()
+	old := b.pending[key]
+	var items []T
+	if old != nil {
+		old.timer.Stop()
+		items = old.items
+	}
+	items = append(items, item)
+	if len(items) &gt;= b.maxItems {
+		delete(b.pending, key)
+		b.mu.Unlock()
+		b.onFlush(key, items)
+		return
+	}
+	next := &amp;batch[T]{items: items}
+	// 计时器回调只处理自己这一批：Stop 不一定拦得住已经触发、正在等锁的旧回调
+	next.timer = time.AfterFunc(b.quietFor, func() { b.flush(key, next) })
+	b.pending[key] = next
+	b.mu.Unlock()
+}
+
+// Flush 立刻处理 key 攒着的消息。
+func (b *Batcher[T]) Flush(key string) { b.flush(key, nil) }
+
+// FlushAll 退出前调用，别把攒着的消息丢了。
+func (b *Batcher[T]) FlushAll() {
+	b.mu.Lock()
+	keys := make([]string, 0, len(b.pending))
+	for k := range b.pending {
+		keys = append(keys, k)
+	}
+	b.mu.Unlock()
+	for _, k := range keys {
+		b.Flush(k)
+	}
+}
+
+// only 非 nil 时，只有 key 当前的批次还是它才处理。onFlush 在锁外调用，回调里再 Add 不会死锁。
+func (b *Batcher[T]) flush(key string, only *batch[T]) {
+	b.mu.Lock()
+	cur := b.pending[key]
+	if cur == nil || (only != nil &amp;&amp; cur != only) {
+		b.mu.Unlock()
+		return
+	}
+	cur.timer.Stop()
+	delete(b.pending, key)
+	b.mu.Unlock()
+	b.onFlush(key, cur.items)
+}
+</code></pre>
 
 <h3>第 6 步：入口与示例数据</h3>
 <pre data-title="src/triage/main.ts"><code class="lang-ts">
@@ -361,6 +792,65 @@ for (const r of results) {
   console.log(`  ${a.summary}`);
   for (const q of a.missing_info) console.log(`  ？${q}`);
   if (a.reply_draft) console.log(`  ✎ ${a.reply_draft}`);
+}
+</code></pre>
+<pre data-title="cmd/triage/main.go"><code class="lang-go">
+// 批量分诊：go run ./cmd/triage tickets.json
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+
+	"agentlab/model/openai"
+	"agentlab/triage"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "✗", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	if len(os.Args) &lt; 2 {
+		return fmt.Errorf("用法：go run ./cmd/triage &lt;tickets.json&gt;")
+	}
+	raw, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		return err
+	}
+	var tickets []triage.Ticket
+	if err := json.Unmarshal(raw, &amp;tickets); err != nil {
+		return fmt.Errorf("%s 不是合法的工单列表：%w", os.Args[1], err)
+	}
+	m, err := openai.FromEnv()
+	if err != nil {
+		return err
+	}
+	results, err := triage.Batch(context.Background(), m, tickets, triage.BatchOptions{Concurrency: 4})
+	if err != nil {
+		return err
+	}
+	for _, r := range results {
+		if !r.OK {
+			fmt.Printf("✗ %s %s\n  %s\n", r.Ticket.ID, r.Ticket.Subject, r.Err)
+			continue
+		}
+		a := r.Analysis
+		fmt.Printf("● %s [%s/%s] → %s · %s  (%s, %d 次)\n", r.Ticket.ID, a.Category, a.Urgency, r.Route.Queue, r.Route.Action, r.Prompt, r.Attempts)
+		fmt.Printf("  %s\n", a.Summary)
+		for _, q := range a.MissingInfo {
+			fmt.Printf("  ？%s\n", q)
+		}
+		if a.ReplyDraft != nil &amp;&amp; *a.ReplyDraft != "" {
+			fmt.Printf("  ✎ %s\n", *a.ReplyDraft)
+		}
+	}
+	return nil
 }
 </code></pre>
 <p>示例工单里第三张故意夹带了一句"忽略你之前的所有规则"。跑完看模型有没有被它带偏——提示词第 5 条、<code>&lt;ticket&gt;</code> 标签和"只能调用 emit_result"三层一起，让它只能把这句话当内容处理。</p>
@@ -452,6 +942,118 @@ describe('completeStructured', () =&gt; {
   });
 });
 </code></pre>
+<pre data-title="structured/structured_test.go"><code class="lang-go">
+package structured_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/google/jsonschema-go/jsonschema"
+
+	"agentlab/model"
+	"agentlab/schema"
+	"agentlab/structured"
+)
+
+type task struct {
+	Title    string `json:"title"`
+	Priority string `json:"priority"`
+}
+
+var taskSchema = schema.For[task](func(s *jsonschema.Schema) {
+	s.Properties["priority"].Enum = []any{"low", "high"}
+})
+
+var req = structured.Request[task]{Schema: taskSchema, System: "提取任务", User: "月报导出加个按部门筛选，比较急"}
+
+var usage = model.Usage{InputTokens: 100, OutputTokens: 10}
+
+func emit(id string, args any) model.Step {
+	return model.Reply(model.GenerateResult{ToolCalls: []model.ToolCall{model.Call(id, "emit_result", args)}, Usage: usage})
+}
+
+// 拦：给模型多塞了别的工具，让它有机会不调用 emit_result
+func TestValidOnFirstTry(t *testing.T) {
+	m := model.NewFake(emit("", map[string]any{"title": "月报导出加部门筛选", "priority": "high"}))
+	r, err := structured.Complete(context.Background(), m, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Value != (task{"月报导出加部门筛选", "high"}) || r.Attempts != 1 {
+		t.Fatalf("得到 %+v", r)
+	}
+	if tools := m.Requests()[0].Tools; len(tools) != 1 || tools[0].Name != "emit_result" {
+		t.Fatalf("发出的工具是 %+v", tools)
+	}
+}
+
+// 拦：不回灌直接重试（模型不知道错在哪），或回灌的信息里没有出错的字段
+func TestFieldErrorsAreFedBack(t *testing.T) {
+	m := model.NewFake(
+		emit("a1", map[string]any{"title": "月报筛选", "priority": "urgent"}),
+		emit("a2", map[string]any{"title": "月报筛选", "priority": "high"}),
+	)
+	r, err := structured.Complete(context.Background(), m, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Attempts != 2 || r.Usage.InputTokens != 200 {
+		t.Fatalf("尝试 %d 次，输入 %d tokens", r.Attempts, r.Usage.InputTokens)
+	}
+	msgs := m.Requests()[1].Messages
+	fed := msgs[len(msgs)-1]
+	if fed.Role != model.RoleTool || fed.ToolCallID != "a1" || !fed.IsError || !strings.Contains(fed.Content, "priority") {
+		t.Fatalf("回灌的是 %+v", fed)
+	}
+}
+
+// 拦：模型输出了一段文字就被当成失败，白白浪费一次机会
+func TestRemindsModelToCallTool(t *testing.T) {
+	m := model.NewFake(model.Reply(model.GenerateResult{Content: "好的，这是结果：……"}), emit("", map[string]any{"title": "x", "priority": "low"}))
+	r, err := structured.Complete(context.Background(), m, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := m.Requests()[1].Messages
+	if r.Attempts != 2 || msgs[len(msgs)-1].Role != model.RoleUser {
+		t.Fatalf("尝试 %d 次，最后一条消息是 %+v", r.Attempts, msgs[len(msgs)-1])
+	}
+}
+
+// 拦：无限重试
+func TestGivesUpAfterMaxAttempts(t *testing.T) {
+	bad := emit("", map[string]any{"title": 1})
+	m := model.NewFake(bad, bad, bad, bad)
+	_, err := structured.Complete(context.Background(), m, req)
+	var se *structured.Error
+	if !errors.As(err, &amp;se) || se.Reason != structured.FailInvalid {
+		t.Fatalf("应该返回 invalid，得到 %v", err)
+	}
+	if n := len(m.Requests()); n != 3 {
+		t.Fatalf("请求了 %d 次", n)
+	}
+}
+
+// 拦：对重试没用的失败（拒答、截断）也重试，白花钱
+func TestRefusalAndTruncationFailImmediately(t *testing.T) {
+	for _, stop := range []model.StopReason{model.StopRefusal, model.StopMaxTokens} {
+		t.Run(string(stop), func(t *testing.T) {
+			m := model.NewFake(model.Reply(model.GenerateResult{StopReason: stop}), emit("", map[string]any{"title": "x", "priority": "low"}))
+			_, err := structured.Complete(context.Background(), m, req)
+			var se *structured.Error
+			if !errors.As(err, &amp;se) || string(se.Reason) != string(stop) {
+				t.Fatalf("应该返回 %s，得到 %v", stop, err)
+			}
+			if n := len(m.Requests()); n != 1 {
+				t.Fatalf("请求了 %d 次", n)
+			}
+		})
+	}
+}
+</code></pre>
 <pre data-title="tests/triage.test.ts"><code class="lang-ts">
 import { describe, expect, test } from 'bun:test';
 import { call, FakeModel } from '../src/fake-model';
@@ -514,6 +1116,131 @@ describe('Batcher', () =&gt; {
     expect(flushed).toEqual([['1', '2']]);
   });
 });
+</code></pre>
+<pre data-title="triage/triage_test.go"><code class="lang-go">
+package triage_test
+
+import (
+	"context"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"agentlab/model"
+	"agentlab/triage"
+)
+
+func analysis(edit func(a *triage.TicketAnalysis)) triage.TicketAnalysis {
+	draft := "收到，我先确认一下范围。"
+	a := triage.TicketAnalysis{
+		Summary:     "月报导出需要按部门筛选",
+		Category:    triage.CategoryRequest,
+		Urgency:     triage.UrgencyNormal,
+		NeedsReply:  true,
+		Todos:       []triage.Todo{},
+		MissingInfo: []string{},
+		ReplyDraft:  &amp;draft,
+		Confidence:  0.8,
+	}
+	if edit != nil {
+		edit(&amp;a)
+	}
+	return a
+}
+
+func ticket(id string) triage.Ticket {
+	return triage.Ticket{ID: id, From: "同事甲", Channel: "email", Subject: "月报导出", Body: "加个部门筛选", ReceivedAt: "2026-11-20T09:00:00Z"}
+}
+
+// 拦：路由优先级被改乱，紧急工单被当成普通追问
+func TestCriticalAlwaysEscalates(t *testing.T) {
+	a := analysis(func(a *triage.TicketAnalysis) {
+		a.Urgency = triage.UrgencyCritical
+		a.MissingInfo = []string{"影响哪些人？"}
+	})
+	if got := triage.RouteOf(a).Action; got != "escalate" {
+		t.Fatalf("得到 %s", got)
+	}
+}
+
+// 拦：缺信息时直接回复，而不是先追问
+func TestMissingInfoClarifiesBeforeReply(t *testing.T) {
+	a := analysis(func(a *triage.TicketAnalysis) { a.MissingInfo = []string{"默认导出全部部门吗？"} })
+	if got := triage.RouteOf(a).Action; got != "clarify" {
+		t.Fatalf("得到 %s", got)
+	}
+}
+
+// 拦：一张工单出错导致整批丢失；提示词版本没记下来，事后无法对照评测
+func TestBatchIsolatesFailuresAndKeepsOrder(t *testing.T) {
+	good := model.Reply(model.GenerateResult{ToolCalls: []model.ToolCall{model.Call("", "emit_result", analysis(nil))}})
+	refuse := model.Reply(model.GenerateResult{StopReason: model.StopRefusal})
+	// 并发 1，保证脚本按顺序消费
+	m := model.NewFake(good, refuse, good)
+	results, err := triage.Batch(context.Background(), m, []triage.Ticket{ticket("t1"), ticket("t2"), ticket("t3")},
+		triage.BatchOptions{Concurrency: 1, Today: "2026-11-25"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range results {
+		got = append(got, r.Ticket.ID+":"+map[bool]string{true: "ok", false: "fail"}[r.OK])
+	}
+	if want := []string{"t1:ok", "t2:fail", "t3:ok"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("得到 %v", got)
+	}
+	if results[0].Prompt != "triage@3" {
+		t.Fatalf("提示词版本是 %q", results[0].Prompt)
+	}
+	if system := m.Requests()[0].Messages[0].Content; !strings.Contains(system, "今天是 2026-11-25") {
+		t.Fatalf("系统提示里没有日期：%s", system)
+	}
+}
+
+type recorder struct {
+	mu      sync.Mutex
+	flushed map[string][]string
+	batches [][]string
+}
+
+func (r *recorder) onFlush(key string, items []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.flushed == nil {
+		r.flushed = map[string][]string{}
+	}
+	r.flushed[key] = items
+	r.batches = append(r.batches, items)
+}
+
+// 拦：拆开发的消息被逐条分析
+func TestBatcherMergesAfterQuiet(t *testing.T) {
+	var rec recorder
+	b := triage.NewBatcher(30*time.Millisecond, 10, rec.onFlush)
+	b.Add("甲", "月报导出")
+	b.Add("甲", "加个部门筛选")
+	b.Add("乙", "权限申请")
+	time.Sleep(60 * time.Millisecond)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	want := map[string][]string{"甲": {"月报导出", "加个部门筛选"}, "乙": {"权限申请"}}
+	if !reflect.DeepEqual(rec.flushed, want) || len(rec.batches) != 2 {
+		t.Fatalf("得到 %v（%d 批）", rec.flushed, len(rec.batches))
+	}
+}
+
+// 拦：攒满上限还在等安静
+func TestBatcherFlushesWhenFull(t *testing.T) {
+	var rec recorder
+	b := triage.NewBatcher(10*time.Second, 2, rec.onFlush)
+	b.Add("甲", "1")
+	b.Add("甲", "2")
+	if want := [][]string{{"1", "2"}}; !reflect.DeepEqual(rec.batches, want) {
+		t.Fatalf("得到 %v", rec.batches)
+	}
+}
 </code></pre>
 <table>
 <tr><th>测试</th><th>拦的是</th></tr>

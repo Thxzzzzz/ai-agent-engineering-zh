@@ -121,6 +121,87 @@ export const addUsage = (a: Usage, b: Usage): Usage =&gt; ({
   cachedInputTokens: a.cachedInputTokens + b.cachedInputTokens,
 });
 </code></pre>
+<pre data-title="model/model.go"><code class="lang-go">
+// Package model 是模型层的最小契约：整个 agent-lab 只依赖这几个类型，换厂商只换适配器。
+package model
+
+import (
+	"context"
+	"encoding/json"
+)
+
+// ToolCall 是模型请求的一次工具调用。Args 在校验之前不可信。
+type ToolCall struct {
+	ID   string          `json:"id"`
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args"`
+}
+
+type Role string
+
+const (
+	RoleSystem    Role = "system"
+	RoleUser      Role = "user"
+	RoleAssistant Role = "assistant"
+	RoleTool      Role = "tool"
+)
+
+// Message 用一个 struct 表示四种消息；ToolCalls 只用于 assistant，ToolCallID/IsError 只用于 tool。
+type Message struct {
+	Role       Role       `json:"role"`
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"toolCalls,omitempty"`
+	ToolCallID string     `json:"toolCallId,omitempty"`
+	IsError    bool       `json:"isError,omitempty"`
+}
+
+type ToolSpec struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+type Usage struct {
+	InputTokens       int `json:"inputTokens"`
+	OutputTokens      int `json:"outputTokens"`
+	CachedInputTokens int `json:"cachedInputTokens"`
+}
+
+// Add 逐项相加：重试和多轮调用花的 token 都要记账。
+func (u Usage) Add(o Usage) Usage {
+	return Usage{
+		InputTokens:       u.InputTokens + o.InputTokens,
+		OutputTokens:      u.OutputTokens + o.OutputTokens,
+		CachedInputTokens: u.CachedInputTokens + o.CachedInputTokens,
+	}
+}
+
+type StopReason string
+
+const (
+	StopEnd       StopReason = "end"
+	StopToolUse   StopReason = "tool_use"
+	StopMaxTokens StopReason = "max_tokens"
+	StopRefusal   StopReason = "refusal"
+)
+
+type GenerateRequest struct {
+	Messages []Message
+	Tools    []ToolSpec
+}
+
+type GenerateResult struct {
+	Content    string
+	ToolCalls  []ToolCall
+	Usage      Usage
+	StopReason StopReason
+}
+
+// Model 是模型层的最小契约；取消与超时走 ctx。
+type Model interface {
+	Generate(ctx context.Context, req GenerateRequest) (GenerateResult, error)
+}
+</code></pre>
 <div class="callout note"><b>为什么 <code>stopReason</code> 要单列出来</b><p>"模型没调用工具"有四种完全不同的含义：正常答完（<code>end</code>）、话说到一半被截断（<code>max_tokens</code>）、拒绝回答（<code>refusal</code>），以及还要继续调工具（<code>tool_use</code>）。把截断和拒答当成正常答案返回，是新手 agent 最常见的静默错误。</p></div>
 
 <h3>第 2 步：假模型 <code>src/fake-model.ts</code></h3>
@@ -157,6 +238,99 @@ export class FakeModel implements Model {
 
 let seq = 0;
 export const call = (name: string, args: unknown, id = `call_${++seq}`): ToolCall =&gt; ({ id, name, args });
+</code></pre>
+<pre data-title="model/fake.go"><code class="lang-go">
+package model
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+)
+
+// Step 是剧本的一步：根据收到的请求给出回复。固定回复用 Reply 包一下；
+// 需要断言"模型这一轮看到了什么"、或模拟"看到某个工具结果后再决定怎么回"时直接写函数。
+// 没填的字段按默认值补：Usage 为 100/20/0，StopReason 按有没有工具调用推断。
+type Step func(req GenerateRequest) GenerateResult
+
+// Reply 把一个固定回复包成一步剧本。
+func Reply(r GenerateResult) Step {
+	return func(GenerateRequest) GenerateResult { return r }
+}
+
+// FakeModel 是离线测试用的假模型：按剧本依次返回回复，并记下每次收到的请求。
+// 可以被多个 goroutine 同时调用（分诊批处理会并发请求）。
+type FakeModel struct {
+	mu       sync.Mutex
+	script   []Step
+	requests []GenerateRequest
+}
+
+func NewFake(script ...Step) *FakeModel {
+	return &amp;FakeModel{script: script}
+}
+
+func (f *FakeModel) Generate(ctx context.Context, req GenerateRequest) (GenerateResult, error) {
+	if err := ctx.Err(); err != nil {
+		return GenerateResult{}, err
+	}
+	f.mu.Lock()
+	// 存快照：调用方之后还会往同一个切片里 append，不复制的话断言会看到"未来"的消息
+	f.requests = append(f.requests, GenerateRequest{Messages: cloneMessages(req.Messages), Tools: slices.Clone(req.Tools)})
+	n := len(f.requests)
+	f.mu.Unlock()
+	if n &gt; len(f.script) {
+		return GenerateResult{}, fmt.Errorf("FakeModel 脚本用完了：第 %d 次调用没有预设回复", n)
+	}
+	r := f.script[n-1](req)
+	if r.Usage == (Usage{}) {
+		r.Usage = Usage{InputTokens: 100, OutputTokens: 20}
+	}
+	if r.StopReason == "" {
+		r.StopReason = StopEnd
+		if len(r.ToolCalls) &gt; 0 {
+			r.StopReason = StopToolUse
+		}
+	}
+	return r, nil
+}
+
+// Requests 返回目前为止收到的全部请求（快照）。
+func (f *FakeModel) Requests() []GenerateRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.requests)
+}
+
+func cloneMessages(ms []Message) []Message {
+	out := make([]Message, len(ms))
+	for i, m := range ms {
+		m.ToolCalls = slices.Clone(m.ToolCalls)
+		for j := range m.ToolCalls {
+			m.ToolCalls[j].Args = bytes.Clone(m.ToolCalls[j].Args)
+		}
+		out[i] = m
+	}
+	return out
+}
+
+var seq atomic.Int64
+
+// Call 构造一次工具调用；args 会被编码成 JSON，id 为空时自动编号。
+func Call(id, name string, args any) ToolCall {
+	if id == "" {
+		id = fmt.Sprintf("call_%d", seq.Add(1))
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		panic(fmt.Sprintf("Call 的参数无法编码成 JSON：%v", err))
+	}
+	return ToolCall{ID: id, Name: name, Args: raw}
+}
 </code></pre>
 
 <h3>第 3 步：工具 <code>src/tools.ts</code></h3>
@@ -265,6 +439,221 @@ export function createReadNote(dir: string) {
   });
 }
 </code></pre>
+<pre data-title="tools/tools.go"><code class="lang-go">
+// Package tools 定义工具接口与 P1 的三个工具。
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"agentlab/model"
+	"agentlab/schema"
+)
+
+// Tool = 给模型看的名字和说明 + 参数 schema + 真正执行的代码。
+// 自带 JSON Schema 的工具（例如来自 MCP 服务）直接实现这个接口即可。
+type Tool interface {
+	Spec() model.ToolSpec
+	// Call 先校验参数再执行；参数不合法时返回 *ArgsError，工具不会被执行。
+	Call(ctx context.Context, args json.RawMessage) (string, error)
+}
+
+// ArgsError 表示模型给的参数没通过校验。循环据此区分"参数不合法"和"执行出错"。
+type ArgsError struct{ Err error }
+
+func (e *ArgsError) Error() string { return e.Err.Error() }
+func (e *ArgsError) Unwrap() error { return e.Err }
+
+// New 定义一个工具：参数类型 A 推导出 JSON Schema，一份定义两种用途——发给模型看，执行前校验模型给的参数。
+func New[A any](name, description string, run func(ctx context.Context, args A) (string, error)) Tool {
+	return &amp;typed[A]{name: name, description: description, schema: schema.For[A](nil), run: run}
+}
+
+type typed[A any] struct {
+	name, description string
+	schema            *schema.Schema[A]
+	run               func(ctx context.Context, args A) (string, error)
+}
+
+func (t *typed[A]) Spec() model.ToolSpec {
+	return model.ToolSpec{Name: t.name, Description: t.description, InputSchema: t.schema.JSON()}
+}
+
+func (t *typed[A]) Call(ctx context.Context, raw json.RawMessage) (string, error) {
+	args, err := t.schema.Parse(raw)
+	if err != nil {
+		return "", &amp;ArgsError{Err: err}
+	}
+	return t.run(ctx, args)
+}
+
+type GetTimeArgs struct {
+	Timezone string `json:"timezone" jsonschema:"IANA 时区名，例如 Asia/Shanghai、Europe/London"`
+}
+
+var GetTime = New("get_time", `查询某个时区的当前日期和时间。需要知道"今天几号""现在几点"时调用。`,
+	func(_ context.Context, a GetTimeArgs) (string, error) {
+		// 时区写错时 LoadLocation 返回错误，由循环当成工具错误回灌给模型
+		loc, err := time.LoadLocation(a.Timezone)
+		if err != nil {
+			return "", err
+		}
+		now := time.Now().In(loc)
+		weekday := [...]string{"日", "一", "二", "三", "四", "五", "六"}[now.Weekday()]
+		return now.Format("2006年1月2日") + " 星期" + weekday + now.Format(" 15:04:05 MST（UTC-07:00）"), nil
+	})
+
+type CalculatorArgs struct {
+	Expression string `json:"expression" jsonschema:"例如 (1200 - 300) * 1.06 / 12"`
+}
+
+var Calculator = New("calculator", "计算四则运算表达式，支持 + - * / 和括号。涉及任何算术都用它，不要心算。",
+	func(_ context.Context, a CalculatorArgs) (string, error) {
+		v, err := Evaluate(a.Expression)
+		if err != nil {
+			return "", err
+		}
+		return strconv.FormatFloat(v, 'f', -1, 64), nil
+	})
+
+var tokenRe = regexp.MustCompile(`\d+(?:\.\d+)?|[()+\-*/]|\S`)
+
+// Evaluate 递归下降求值：只认数字、运算符和括号。绝不交给任何"执行代码"的东西——参数来自模型，等于来自不可信输入。
+func Evaluate(input string) (float64, error) {
+	tokens := tokenRe.FindAllString(input, -1)
+	pos := 0
+	peek := func() string {
+		if pos &lt; len(tokens) {
+			return tokens[pos]
+		}
+		return ""
+	}
+	next := func() string { t := peek(); pos++; return t }
+
+	var expr func() (float64, error)
+	var primary func() (float64, error)
+	primary = func() (float64, error) {
+		t := next()
+		switch {
+		case t == "(":
+			v, err := expr()
+			if err != nil {
+				return 0, err
+			}
+			if next() != ")" {
+				return 0, errors.New("缺少右括号")
+			}
+			return v, nil
+		case t == "-":
+			v, err := primary()
+			return -v, err
+		case t != "" &amp;&amp; t[0] &gt;= '0' &amp;&amp; t[0] &lt;= '9':
+			return strconv.ParseFloat(t, 64)
+		case t == "":
+			return 0, errors.New("无法识别的符号：（表达式结尾）")
+		}
+		return 0, fmt.Errorf("无法识别的符号：%s", t)
+	}
+	term := func() (float64, error) {
+		v, err := primary()
+		for err == nil &amp;&amp; (peek() == "*" || peek() == "/") {
+			op := next()
+			var r float64
+			if r, err = primary(); err != nil {
+				break
+			}
+			if op == "/" &amp;&amp; r == 0 {
+				return 0, errors.New("除数为 0")
+			}
+			if op == "*" {
+				v *= r
+			} else {
+				v /= r
+			}
+		}
+		return v, err
+	}
+	expr = func() (float64, error) {
+		v, err := term()
+		for err == nil &amp;&amp; (peek() == "+" || peek() == "-") {
+			op := next()
+			var r float64
+			if r, err = term(); err == nil {
+				if op == "+" {
+					v += r
+				} else {
+					v -= r
+				}
+			}
+		}
+		return v, err
+	}
+
+	v, err := expr()
+	if err != nil {
+		return 0, err
+	}
+	if pos &lt; len(tokens) {
+		return 0, fmt.Errorf("多余的符号：%s", tokens[pos])
+	}
+	return v, nil
+}
+
+type ReadNoteArgs struct {
+	Name string `json:"name" jsonschema:"笔记文件名，例如 weekly.md；传 \"?\" 列出全部"`
+}
+
+// ReadNote 只能读 dir 目录下的笔记。先用 filepath.IsLocal 挡住 ../ 和绝对路径，
+// 再经 os.Root 打开：它连"目录里的符号链接指向目录外"也会拒绝，只检查字符串是不够的。
+func ReadNote(dir string) Tool {
+	return New("read_note", `读取一篇本地笔记的全文。不知道文件名时，先传 "?" 列出所有笔记。`,
+		func(_ context.Context, a ReadNoteArgs) (string, error) {
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				return "", err
+			}
+			defer root.Close()
+			all, err := fs.Glob(root.FS(), "*.md") // 按文件名排序
+			if err != nil {
+				return "", err
+			}
+			if a.Name == "?" {
+				if len(all) == 0 {
+					return "（没有笔记）", nil
+				}
+				return strings.Join(all, "\n"), nil
+			}
+			if !filepath.IsLocal(a.Name) {
+				return "", errors.New("只能读取笔记目录里的文件")
+			}
+			f, err := root.Open(a.Name)
+			if errors.Is(err, fs.ErrNotExist) {
+				existing := strings.Join(all, "、")
+				if existing == "" {
+					existing = "无"
+				}
+				return "", fmt.Errorf("没有 %s。现有笔记：%s", a.Name, existing)
+			}
+			if err != nil {
+				return "", fmt.Errorf("只能读取笔记目录里的文件：%w", err)
+			}
+			defer f.Close()
+			b, err := io.ReadAll(f)
+			return string(b), err
+		})
+}
+</code></pre>
 <div class="callout danger"><b>工具参数等于不可信输入</b>
 <p>模型给的参数可能被它读到的内容操纵（第 9 章的提示注入）。所以 <code>calculator</code> 自己写了一个只认数字和运算符的解析器，绝不用 <code>eval</code>；<code>read_note</code> 先把路径解析成绝对路径，再确认它仍在笔记目录里——只检查字符串里有没有 <code>..</code> 是不够的，绝对路径和符号拼接都能绕过。</p></div>
 
@@ -355,6 +744,152 @@ async function executeTool(tools: Map&lt;string, Tool&gt;, call: ToolCall, opts:
     if (opts.signal?.aborted) throw err; // 用户叫停不是工具错误，直接终止
     return { isError: true, content: `工具执行出错：${err instanceof Error ? err.message : String(err)}` };
   }
+}
+</code></pre>
+<pre data-title="agent/loop.go"><code class="lang-go">
+// Package agent 是 P1 的核心循环：请求模型 → 执行工具 → 结果回灌，直到模型不再调用工具。
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"agentlab/model"
+	"agentlab/tools"
+)
+
+type EventKind string
+
+const (
+	EventModel EventKind = "model"
+	EventTool  EventKind = "tool"
+)
+
+// Event 是循环每一步的通知。Kind 为 model 时用 Step/Content/ToolCalls，为 tool 时用 Name/Args/Content/IsError。
+type Event struct {
+	Kind      EventKind
+	Step      int
+	Content   string
+	ToolCalls []model.ToolCall
+	Name      string
+	Args      json.RawMessage
+	IsError   bool
+}
+
+type Options struct {
+	Model          model.Model
+	Tools          []tools.Tool
+	System         string
+	MaxSteps       int // 0 表示默认 10
+	MaxResultChars int // 0 表示默认 8000
+	OnEvent        func(Event)
+}
+
+type Result struct {
+	Text     string
+	Messages []model.Message
+	Steps    int
+	Usage    model.Usage
+}
+
+// Error 带上完整消息记录返回，调用方能看到 agent 在哪一步、因为什么停下。
+type Error struct {
+	Msg      string
+	Messages []model.Message
+}
+
+func (e *Error) Error() string { return e.Msg }
+
+// Run 跑一次 agent。用户叫停（ctx 取消）时返回 ctx.Err()，不再请求模型。
+func Run(ctx context.Context, goal string, opts Options) (Result, error) {
+	maxSteps := orDefault(opts.MaxSteps, 10)
+	byName := make(map[string]tools.Tool, len(opts.Tools))
+	specs := make([]model.ToolSpec, 0, len(opts.Tools))
+	for _, t := range opts.Tools {
+		spec := t.Spec()
+		byName[spec.Name] = t
+		specs = append(specs, spec)
+	}
+	emit := func(e Event) {
+		if opts.OnEvent != nil {
+			opts.OnEvent(e)
+		}
+	}
+	messages := []model.Message{
+		{Role: model.RoleSystem, Content: opts.System},
+		{Role: model.RoleUser, Content: goal},
+	}
+	var usage model.Usage
+
+	for step := 1; step &lt;= maxSteps; step++ {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+		reply, err := opts.Model.Generate(ctx, model.GenerateRequest{Messages: messages, Tools: specs})
+		if err != nil {
+			return Result{}, err
+		}
+		usage = usage.Add(reply.Usage)
+		messages = append(messages, model.Message{Role: model.RoleAssistant, Content: reply.Content, ToolCalls: reply.ToolCalls})
+		emit(Event{Kind: EventModel, Step: step, Content: reply.Content, ToolCalls: reply.ToolCalls})
+
+		if reply.StopReason == model.StopRefusal {
+			return Result{}, &amp;Error{Msg: "模型拒绝了这个请求", Messages: messages}
+		}
+		if len(reply.ToolCalls) == 0 {
+			if reply.StopReason == model.StopMaxTokens {
+				return Result{}, &amp;Error{Msg: "回答被截断（max_tokens）", Messages: messages}
+			}
+			return Result{Text: reply.Content, Messages: messages, Steps: step, Usage: usage}, nil
+		}
+		// 每个 tool_call 都必须有一条对应的 tool 消息，否则下一次请求会被 API 拒绝
+		for _, call := range reply.ToolCalls {
+			content, isError, err := executeTool(ctx, byName, call, orDefault(opts.MaxResultChars, 8000))
+			if err != nil {
+				return Result{}, err
+			}
+			messages = append(messages, model.Message{Role: model.RoleTool, ToolCallID: call.ID, Content: content, IsError: isError})
+			emit(Event{Kind: EventTool, Name: call.Name, Args: call.Args, Content: content, IsError: isError})
+		}
+	}
+	return Result{}, &amp;Error{Msg: fmt.Sprintf("超过最大步数 %d 仍未完成", maxSteps), Messages: messages}
+}
+
+// 三类错误都不返回 err，而是变成 isError 的结果回灌，让模型自己修正：工具不存在、参数不合法、执行失败。
+// 只有用户叫停才返回 err，终止整个循环。
+func executeTool(ctx context.Context, byName map[string]tools.Tool, call model.ToolCall, maxChars int) (string, bool, error) {
+	tool, ok := byName[call.Name]
+	if !ok {
+		names := slices.Sorted(maps.Keys(byName))
+		return fmt.Sprintf("没有名为 %s 的工具。可用工具：%s", call.Name, strings.Join(names, "、")), true, nil
+	}
+	out, err := tool.Call(ctx, call.Args)
+	var argsErr *tools.ArgsError
+	switch {
+	case errors.As(err, &amp;argsErr):
+		return "参数不合法，请修正后重试：\n" + argsErr.Error(), true, nil
+	case err != nil &amp;&amp; ctx.Err() != nil:
+		return "", false, err // 用户叫停不是工具错误，直接终止
+	case err != nil:
+		return "工具执行出错：" + err.Error(), true, nil
+	}
+	if n := utf8.RuneCountInString(out); n &gt; maxChars {
+		out = fmt.Sprintf("%s\n…（已截断，共 %d 字）", string([]rune(out)[:maxChars]), n)
+	}
+	return out, false, nil
+}
+
+func orDefault(v, def int) int {
+	if v &gt; 0 {
+		return v
+	}
+	return def
 }
 </code></pre>
 
@@ -458,6 +993,216 @@ function stopReasonOf(finish: string | null, refusal?: string | null): StopReaso
   return 'end';
 }
 </code></pre>
+<pre data-title="model/openai/compatible.go"><code class="lang-go">
+// Package openai 是 OpenAI Chat Completions 兼容接口的适配器：多数模型厂商与本地推理服务都提供这套接口。
+// 只用 net/http，不引 SDK，好让你看清线上传的到底是什么。
+package openai
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+
+	"agentlab/model"
+)
+
+type Options struct {
+	BaseURL   string
+	APIKey    string
+	Model     string
+	MaxTokens int // 0 表示不传，用服务端默认值
+}
+
+type CompatibleModel struct {
+	opts   Options
+	client *http.Client
+}
+
+func New(opts Options) *CompatibleModel {
+	return &amp;CompatibleModel{opts: opts, client: http.DefaultClient}
+}
+
+// FromEnv 从环境变量读取配置。Go 不会自动读 .env，先 set -a; source .env; set +a。
+func FromEnv() (*CompatibleModel, error) {
+	name := os.Getenv("LLM_MODEL")
+	if name == "" {
+		return nil, errors.New("请设置 LLM_MODEL（以及 LLM_BASE_URL、LLM_API_KEY），见 .env.example")
+	}
+	baseURL := os.Getenv("LLM_BASE_URL")
+	if baseURL == "" {
+		baseURL = "https://api.openai.com/v1"
+	}
+	return New(Options{BaseURL: baseURL, APIKey: os.Getenv("LLM_API_KEY"), Model: name}), nil
+}
+
+type wireToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function *struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function,omitempty"`
+}
+
+type wireResponse struct {
+	Choices []struct {
+		FinishReason *string `json:"finish_reason"`
+		Message      struct {
+			Content   *string        `json:"content"`
+			Refusal   *string        `json:"refusal"`
+			ToolCalls []wireToolCall `json:"tool_calls"`
+		} `json:"message"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		PromptTokensDetails *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+	} `json:"usage"`
+}
+
+func (m *CompatibleModel) Generate(ctx context.Context, req model.GenerateRequest) (model.GenerateResult, error) {
+	body := map[string]any{"model": m.opts.Model, "messages": toWire(req.Messages)}
+	if m.opts.MaxTokens &gt; 0 {
+		body["max_tokens"] = m.opts.MaxTokens
+	}
+	if len(req.Tools) &gt; 0 {
+		wireTools := make([]map[string]any, len(req.Tools))
+		for i, t := range req.Tools {
+			wireTools[i] = map[string]any{
+				"type":     "function",
+				"function": map[string]any{"name": t.Name, "description": t.Description, "parameters": t.InputSchema},
+			}
+		}
+		body["tools"] = wireTools
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return model.GenerateResult{}, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(m.opts.BaseURL, "/")+"/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		return model.GenerateResult{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if m.opts.APIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+m.opts.APIKey)
+	}
+	res, err := m.client.Do(httpReq)
+	if err != nil {
+		return model.GenerateResult{}, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode &lt; 200 || res.StatusCode &gt; 299 {
+		text, _ := io.ReadAll(io.LimitReader(res.Body, 500))
+		return model.GenerateResult{}, fmt.Errorf("模型接口返回 %d：%s", res.StatusCode, text)
+	}
+	var data wireResponse
+	if err := json.NewDecoder(res.Body).Decode(&amp;data); err != nil {
+		return model.GenerateResult{}, fmt.Errorf("模型接口返回的不是合法 JSON：%w", err)
+	}
+	if len(data.Choices) == 0 {
+		return model.GenerateResult{}, errors.New("模型接口没有返回 choices")
+	}
+	choice := data.Choices[0]
+
+	var calls []model.ToolCall
+	for _, c := range choice.Message.ToolCalls {
+		if c.Type == "function" &amp;&amp; c.Function != nil {
+			calls = append(calls, model.ToolCall{ID: c.ID, Name: c.Function.Name, Args: parseArgs(c.Function.Arguments)})
+		}
+	}
+	result := model.GenerateResult{
+		Content:    deref(choice.Message.Content),
+		ToolCalls:  calls,
+		StopReason: stopReasonOf(deref(choice.FinishReason), deref(choice.Message.Refusal)),
+	}
+	if result.Content == "" {
+		result.Content = deref(choice.Message.Refusal)
+	}
+	if u := data.Usage; u != nil {
+		result.Usage = model.Usage{InputTokens: u.PromptTokens, OutputTokens: u.CompletionTokens}
+		if u.PromptTokensDetails != nil {
+			result.Usage.CachedInputTokens = u.PromptTokensDetails.CachedTokens
+		}
+	}
+	return result, nil
+}
+
+func toWire(messages []model.Message) []map[string]any {
+	out := make([]map[string]any, len(messages))
+	for i, m := range messages {
+		switch m.Role {
+		case model.RoleAssistant:
+			w := map[string]any{"role": "assistant", "content": nil}
+			if m.Content != "" { // 有的兼容端点要求只有工具调用时 content 为 null
+				w["content"] = m.Content
+			}
+			if len(m.ToolCalls) &gt; 0 {
+				calls := make([]map[string]any, len(m.ToolCalls))
+				for j, c := range m.ToolCalls {
+					args := string(c.Args)
+					if args == "" {
+						args = "{}"
+					}
+					calls[j] = map[string]any{
+						"id": c.ID, "type": "function",
+						"function": map[string]any{"name": c.Name, "arguments": args},
+					}
+				}
+				w["tool_calls"] = calls
+			}
+			out[i] = w
+		case model.RoleTool:
+			content := m.Content
+			if m.IsError {
+				content = "[错误] " + content
+			}
+			out[i] = map[string]any{"role": "tool", "tool_call_id": m.ToolCallID, "content": content}
+		default:
+			out[i] = map[string]any{"role": string(m.Role), "content": m.Content}
+		}
+	}
+	return out
+}
+
+// 模型生成的 arguments 是字符串，不保证是合法 JSON。不合法就当作一个 JSON 字符串原样交出去，由参数校验报错回灌。
+func parseArgs(raw string) json.RawMessage {
+	if json.Valid([]byte(raw)) {
+		return json.RawMessage(raw)
+	}
+	quoted, _ := json.Marshal(raw)
+	return quoted
+}
+
+func stopReasonOf(finish, refusal string) model.StopReason {
+	switch {
+	case refusal != "":
+		return model.StopRefusal
+	case finish == "tool_calls":
+		return model.StopToolUse
+	case finish == "length":
+		return model.StopMaxTokens
+	case finish == "content_filter":
+		return model.StopRefusal
+	}
+	return model.StopEnd
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+</code></pre>
 <div class="callout tip"><b>arguments 解析失败怎么办</b><p>不在适配器里抛错，而是把原始字符串交给循环，让 zod 校验失败、把错误回灌给模型。这样"JSON 写坏了"和"字段写错了"走同一条自我修正的路径，代码也只有一处。</p></div>
 
 <h3>第 6 步：命令行入口 <code>src/main.ts</code></h3>
@@ -501,6 +1246,78 @@ const result = await runAgent(goal, {
 console.log(`\n${result.text}`);
 const u = result.usage;
 console.log(`\x1b[2m（${result.steps} 轮；输入 ${u.inputTokens} tokens，其中缓存命中 ${u.cachedInputTokens}；输出 ${u.outputTokens}）\x1b[0m`);
+</code></pre>
+<pre data-title="cmd/agent/main.go"><code class="lang-go">
+// 命令行 agent：go run ./cmd/agent "你的问题"
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+
+	"agentlab/agent"
+	"agentlab/model/openai"
+	"agentlab/tools"
+)
+
+const system = `你是一个办公助理。可以查时间、做计算、读用户的本地笔记。
+- 需要事实时先用工具查，不要编造；算术一律用 calculator。
+- 工具报错时读错误信息，修正参数再试；同一个错误最多重试一次，仍失败就如实告诉用户。
+- 回答用简体中文，简洁直接。`
+
+func main() {
+	goal := strings.TrimSpace(strings.Join(os.Args[1:], " "))
+	if goal == "" {
+		fmt.Fprintln(os.Stderr, `用法：go run ./cmd/agent "你的问题"`)
+		os.Exit(1)
+	}
+	// Ctrl+C 取消 ctx：循环不再请求模型，正在执行的工具也会收到取消
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	m, err := openai.FromEnv()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	result, err := agent.Run(ctx, goal, agent.Options{
+		Model:   m,
+		Tools:   []tools.Tool{tools.GetTime, tools.Calculator, tools.ReadNote("notes")},
+		System:  system,
+		OnEvent: printEvent,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "✗", err)
+		os.Exit(1)
+	}
+	fmt.Printf("\n%s\n", result.Text)
+	u := result.Usage
+	fmt.Printf("\x1b[2m（%d 轮；输入 %d tokens，其中缓存命中 %d；输出 %d）\x1b[0m\n", result.Steps, u.InputTokens, u.CachedInputTokens, u.OutputTokens)
+}
+
+func printEvent(e agent.Event) {
+	if e.Kind == agent.EventModel {
+		if e.Content != "" {
+			fmt.Printf("\x1b[2m[第 %d 轮] %s\x1b[0m\n", e.Step, e.Content)
+		}
+		for _, c := range e.ToolCalls {
+			fmt.Printf("\x1b[36m→ %s(%s)\x1b[0m\n", c.Name, c.Args)
+		}
+		return
+	}
+	color := "\x1b[32m"
+	if e.IsError {
+		color = "\x1b[31m"
+	}
+	content := []rune(e.Content)
+	if len(content) &gt; 200 {
+		content = content[:200]
+	}
+	fmt.Printf("%s← %s\x1b[0m\n", color, string(content))
+}
 </code></pre>
 <p>再放一篇笔记，给 <code>read_note</code> 读：</p>
 <pre data-title="notes/weekly.md"><code>
@@ -594,6 +1411,181 @@ describe('工具', () =&gt; {
     expect(() =&gt; evaluate('1 / 0')).toThrow('除数为 0');
   });
 });
+</code></pre>
+<pre data-title="agent/loop_test.go"><code class="lang-go">
+package agent_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"agentlab/agent"
+	"agentlab/model"
+	"agentlab/tools"
+)
+
+func opts(m model.Model) agent.Options {
+	return agent.Options{Model: m, System: "测试", Tools: []tools.Tool{tools.Calculator}}
+}
+
+func calls(cs ...model.ToolCall) model.Step {
+	return model.Reply(model.GenerateResult{ToolCalls: cs})
+}
+
+func text(s string) model.Step {
+	return model.Reply(model.GenerateResult{Content: s})
+}
+
+func last(ms []model.Message) model.Message { return ms[len(ms)-1] }
+
+// 拦：忘了把工具结果追加进上下文，模型第二轮看不到 42
+func TestToolResultIsFedBack(t *testing.T) {
+	m := model.NewFake(calls(model.Call("c1", "calculator", map[string]any{"expression": "6*7"})), text("答案是 42"))
+	r, err := agent.Run(context.Background(), "6 乘 7 是多少", opts(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Text != "答案是 42" || r.Steps != 2 {
+		t.Fatalf("得到 %q，%d 步", r.Text, r.Steps)
+	}
+	want := model.Message{Role: model.RoleTool, ToolCallID: "c1", Content: "42", IsError: false}
+	if got := last(m.Requests()[1].Messages); !reflect.DeepEqual(got, want) {
+		t.Fatalf("第二轮最后一条消息是 %+v", got)
+	}
+}
+
+// 拦：模型幻觉出一个工具名，整个程序崩溃
+func TestUnknownToolIsFedBackAndLoopContinues(t *testing.T) {
+	m := model.NewFake(calls(model.Call("", "web_search", map[string]any{"q": "x"})), text("我没有搜索工具"))
+	r, err := agent.Run(context.Background(), "搜一下", opts(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fed := last(m.Requests()[1].Messages); fed.Role != model.RoleTool || !fed.IsError {
+		t.Fatalf("回灌的是 %+v", fed)
+	}
+	if r.Text != "我没有搜索工具" {
+		t.Fatalf("得到 %q", r.Text)
+	}
+}
+
+// 拦：不校验就执行工具，用错误的参数改了外部数据
+func TestInvalidArgsAreNotExecuted(t *testing.T) {
+	ran := false
+	spy := tools.New("calculator", "", func(context.Context, tools.CalculatorArgs) (string, error) {
+		ran = true
+		return "0", nil
+	})
+	m := model.NewFake(calls(model.Call("", "calculator", map[string]any{"expr": "1+1"})), text("好"))
+	o := opts(m)
+	o.Tools = []tools.Tool{spy}
+	if _, err := agent.Run(context.Background(), "算", o); err != nil {
+		t.Fatal(err)
+	}
+	if ran {
+		t.Fatal("参数不合法时工具不应该被执行")
+	}
+	// 回灌的是字段级错误：jsonschema-go 报告第一处违规，这里是多出来的 expr 字段
+	if fed := last(m.Requests()[1].Messages); !fed.IsError || !strings.Contains(fed.Content, `"expr"`) {
+		t.Fatalf("回灌的是 %+v", fed)
+	}
+}
+
+// 拦：模型绕圈时循环永不停止
+func TestMaxStepsReturnsErrorWithTranscript(t *testing.T) {
+	loopForever := func(model.GenerateRequest) model.GenerateResult {
+		return model.GenerateResult{ToolCalls: []model.ToolCall{model.Call("", "calculator", map[string]any{"expression": "1+1"})}}
+	}
+	m := model.NewFake(loopForever, loopForever, loopForever)
+	o := opts(m)
+	o.MaxSteps = 3
+	_, err := agent.Run(context.Background(), "绕圈", o)
+	var agentErr *agent.Error
+	if !errors.As(err, &amp;agentErr) {
+		t.Fatalf("应该返回 *agent.Error，得到 %v", err)
+	}
+	if n := len(agentErr.Messages); n != 2+3*2 {
+		t.Fatalf("消息记录有 %d 条", n)
+	}
+}
+
+// 拦：用户已经叫停，循环还在继续请求模型
+func TestCancelStopsRequestingModel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := model.NewFake(
+		func(model.GenerateRequest) model.GenerateResult {
+			cancel()
+			return model.GenerateResult{ToolCalls: []model.ToolCall{model.Call("", "calculator", map[string]any{"expression": "1+1"})}}
+		},
+		text("不应该走到这里"),
+	)
+	_, err := agent.Run(ctx, "算", opts(m))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("应该返回 context.Canceled，得到 %v", err)
+	}
+	if n := len(m.Requests()); n != 1 {
+		t.Fatalf("叫停后又请求了模型，共 %d 次", n)
+	}
+}
+
+// 拦：把"抱歉，无法协助"当成正常答案返回给上层
+func TestRefusalIsAnError(t *testing.T) {
+	m := model.NewFake(model.Reply(model.GenerateResult{Content: "抱歉，无法协助", StopReason: model.StopRefusal}))
+	_, err := agent.Run(context.Background(), "x", opts(m))
+	if err == nil || !strings.Contains(err.Error(), "拒绝") {
+		t.Fatalf("应该报拒绝，得到 %v", err)
+	}
+}
+
+// 拦：路径穿越，读到笔记目录之外的文件
+func TestReadNoteRejectsPathsOutsideDir(t *testing.T) {
+	dir := t.TempDir()
+	notes := filepath.Join(dir, "notes")
+	must(t, os.Mkdir(notes, 0o755))
+	must(t, os.WriteFile(filepath.Join(notes, "weekly.md"), []byte("周报模板"), 0o644))
+	must(t, os.WriteFile(filepath.Join(dir, "secret.md"), []byte("机密"), 0o644))
+	must(t, os.Symlink(filepath.Join(dir, "secret.md"), filepath.Join(notes, "link.md")))
+	readNote := tools.ReadNote(notes)
+	ctx := context.Background()
+
+	if out, err := readNote.Call(ctx, []byte(`{"name":"weekly.md"}`)); err != nil || out != "周报模板" {
+		t.Fatalf("读 weekly.md 得到 %q, %v", out, err)
+	}
+	for _, name := range []string{"../../etc/passwd", "/etc/passwd", "link.md"} {
+		out, err := readNote.Call(ctx, []byte(`{"name":"`+name+`"}`))
+		if err == nil || !strings.Contains(err.Error(), "只能读取") {
+			t.Fatalf("%s 应该被拒绝，得到 %q, %v", name, out, err)
+		}
+	}
+}
+
+// 拦：有人把 calculator 改成"执行代码"的实现
+func TestCalculatorOnlyDoesArithmetic(t *testing.T) {
+	for expr, want := range map[string]float64{"(1200 - 300) * 2 / 3": 600, "-3 + 5": 2} {
+		if got, err := tools.Evaluate(expr); err != nil || got != want {
+			t.Fatalf("%s = %v, %v；期望 %v", expr, got, err, want)
+		}
+	}
+	if _, err := tools.Evaluate("process.exit(1)"); err == nil {
+		t.Fatal("非算术表达式应该报错")
+	}
+	if _, err := tools.Evaluate("1 / 0"); err == nil || !strings.Contains(err.Error(), "除数为 0") {
+		t.Fatalf("1 / 0 应该报除数为 0，得到 %v", err)
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 </code></pre>
 <table>
 <tr><th>测试</th><th>拦的是</th></tr>
