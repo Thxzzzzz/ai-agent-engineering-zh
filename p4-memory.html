@@ -210,6 +210,232 @@ export function forget(db: Database, subject: string): number {
   return n;
 }
 </code></pre>
+<pre data-title="memory/store.go"><code class="lang-go">
+// Package memory 是 P4 的长期记忆：带出处与有效期的事实条目、检索打分、写入时的去重与冲突处理、人物档案与反思。
+package memory
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"agentlab/store"
+)
+
+type Origin string
+
+const (
+	OriginAuto   Origin = "auto"   // 从对话里自动抽取
+	OriginManual Origin = "manual" // 人手写的，自动流程不改
+)
+
+// Memory 对应 memories 表的一行；时间都是 Unix 毫秒，可为 NULL 的列用指针。
+type Memory struct {
+	ID              string  `json:"id"`
+	Subject         string  `json:"subject"`
+	Content         string  `json:"content"`
+	SourceMessageID string  `json:"source_message_id"`
+	Importance      int     `json:"importance"`
+	Origin          Origin  `json:"origin"`
+	CreatedAt       int64   `json:"created_at"`
+	LastAccessedAt  int64   `json:"last_accessed_at"`
+	ValidFrom       int64   `json:"valid_from"`
+	ValidTo         *int64  `json:"valid_to"`
+	Supersedes      *string `json:"supersedes"`
+}
+
+// NewMemory 是写入一条记忆需要的字段。ValidFrom 为零值表示从 now 起成立；Supersedes 为空表示不取代任何记忆。
+type NewMemory struct {
+	Subject         string
+	Content         string
+	SourceMessageID string
+	Importance      int
+	Origin          Origin
+	ValidFrom       time.Time
+	Supersedes      string
+}
+
+const columns = "id, subject, content, source_message_id, importance, origin, created_at, last_accessed_at, valid_from, valid_to, supersedes"
+
+// Insert 写入一条记忆，连同全文索引，放在一个事务里。
+func Insert(ctx context.Context, db *sql.DB, m NewMemory, now time.Time) (Memory, error) {
+	var out Memory
+	err := store.InTx(ctx, db, func(tx *sql.Tx) error {
+		var err error
+		out, err = insert(ctx, tx, m, now)
+		return err
+	})
+	return out, err
+}
+
+// insert 是 Insert 的事务内版本：调用方要把它和别的写操作放进同一个事务时用。
+func insert(ctx context.Context, db store.DBTX, m NewMemory, now time.Time) (Memory, error) {
+	id := strings.ToLower(rand.Text()[:8])
+	validFrom := m.ValidFrom
+	if validFrom.IsZero() {
+		validFrom = now
+	}
+	var supersedes any
+	if m.Supersedes != "" {
+		supersedes = m.Supersedes
+	}
+	_, err := db.ExecContext(ctx,
+		`INSERT INTO memories (id, subject, content, source_message_id, importance, origin, created_at, last_accessed_at, valid_from, supersedes)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, m.Subject, m.Content, m.SourceMessageID, m.Importance, m.Origin, now.UnixMilli(), now.UnixMilli(), validFrom.UnixMilli(), supersedes)
+	if err != nil {
+		return Memory{}, err
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO memories_fts (memory_id, subject, content) VALUES (?, ?, ?)", id, m.Subject, m.Content); err != nil {
+		return Memory{}, err
+	}
+	return Get(ctx, db, id)
+}
+
+// Get 取一条记忆；不存在时返回 sql.ErrNoRows。
+func Get(ctx context.Context, db store.DBTX, id string) (Memory, error) {
+	return scan(db.QueryRowContext(ctx, "SELECT "+columns+" FROM memories WHERE id = ?", id))
+}
+
+func scan(row interface{ Scan(...any) error }) (Memory, error) {
+	var m Memory
+	err := row.Scan(&amp;m.ID, &amp;m.Subject, &amp;m.Content, &amp;m.SourceMessageID, &amp;m.Importance, &amp;m.Origin,
+		&amp;m.CreatedAt, &amp;m.LastAccessedAt, &amp;m.ValidFrom, &amp;m.ValidTo, &amp;m.Supersedes)
+	return m, err
+}
+
+// Invalidate 让一条记忆失效而不是删除：旧事实留着，标明它到什么时候为止成立。"以前谁负责"这类问题还答得上来，出错也能追查。
+// 返回 false 表示它不存在或早已失效。
+func Invalidate(ctx context.Context, db store.DBTX, id string, at time.Time) (bool, error) {
+	res, err := db.ExecContext(ctx, "UPDATE memories SET valid_to = ? WHERE id = ? AND valid_to IS NULL", at.UnixMilli(), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// Valid 按成立时间列出一个对象仍然有效的记忆。
+func Valid(ctx context.Context, db store.DBTX, subject string) ([]Memory, error) {
+	rows, err := db.QueryContext(ctx, "SELECT "+columns+" FROM memories WHERE subject = ? AND valid_to IS NULL ORDER BY valid_from", subject)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Memory
+	for rows.Next() {
+		m, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+var separators = regexp.MustCompile(`[\s\p{P}\p{S}]+`)
+
+// FTSQuery 把查询拆成三字片段再 OR 起来（trigram 分词），命中的片段越多 bm25 越靠前。中文不需要额外的分词器。
+// 拆不出任何片段（查询太短）时返回空字符串。
+func FTSQuery(text string) string {
+	var grams []string
+	seen := map[string]bool{}
+	for _, word := range separators.Split(text, -1) {
+		chars := []rune(word)
+		for i := 0; i+3 &lt;= len(chars); i++ {
+			g := string(chars[i : i+3])
+			if !seen[g] {
+				seen[g] = true
+				grams = append(grams, g)
+			}
+		}
+	}
+	if len(grams) &gt; 64 {
+		grams = grams[:64]
+	}
+	for i, g := range grams {
+		grams[i] = `"` + strings.ReplaceAll(g, `"`, `""`) + `"`
+	}
+	return strings.Join(grams, " OR ")
+}
+
+// Candidate 是全文检索的一条命中；BM25 越小越相关（SQLite 的 bm25() 返回负数）。
+type Candidate struct {
+	Memory
+	BM25 float64 `json:"bm25"`
+}
+
+type SearchOptions struct {
+	Subject string // 空表示不限对象
+	Limit   int    // 0 表示默认 20
+}
+
+// Search 按关键词找仍然有效的相似记忆（只看有效的：失效的事实不该再影响判断）。
+func Search(ctx context.Context, db store.DBTX, text string, opts SearchOptions) ([]Candidate, error) {
+	q := FTSQuery(text)
+	if q == "" {
+		return nil, nil
+	}
+	limit := opts.Limit
+	if limit &lt;= 0 {
+		limit = 20
+	}
+	where, args := "", []any{q}
+	if opts.Subject != "" {
+		where, args = "AND m.subject = ?", append(args, opts.Subject)
+	}
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(
+		`SELECT m.id, m.subject, m.content, m.source_message_id, m.importance, m.origin, m.created_at, m.last_accessed_at,
+		        m.valid_from, m.valid_to, m.supersedes, bm25(memories_fts) AS bm25
+		 FROM memories_fts f JOIN memories m ON m.id = f.memory_id
+		 WHERE memories_fts MATCH ? AND m.valid_to IS NULL %s
+		 ORDER BY bm25 LIMIT ?`, where), append(args, limit)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Candidate
+	for rows.Next() {
+		var c Candidate
+		m := &amp;c.Memory
+		if err := rows.Scan(&amp;m.ID, &amp;m.Subject, &amp;m.Content, &amp;m.SourceMessageID, &amp;m.Importance, &amp;m.Origin,
+			&amp;m.CreatedAt, &amp;m.LastAccessedAt, &amp;m.ValidFrom, &amp;m.ValidTo, &amp;m.Supersedes, &amp;c.BM25); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// Forget 在用户要求"忘掉某人"时真删除：记忆、索引、档案一起删。（自动更新用失效，用户删除用删除，两件事别混。）
+// 返回删掉的记忆条数。
+func Forget(ctx context.Context, db *sql.DB, subject string) (int, error) {
+	var n int64
+	err := store.InTx(ctx, db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM memories_fts WHERE subject = ?", subject); err != nil {
+			return err
+		}
+		// 别人的记忆可能取代过这个人的记忆：先断开引用，否则外键会挡住删除
+		if _, err := tx.ExecContext(ctx, "UPDATE memories SET supersedes = NULL WHERE supersedes IN (SELECT id FROM memories WHERE subject = ?)", subject); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, "DELETE FROM memories WHERE subject = ?", subject)
+		if err != nil {
+			return err
+		}
+		if n, err = res.RowsAffected(); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM profiles WHERE subject = ?", subject)
+		return err
+	})
+	return int(n), err
+}
+</code></pre>
 <div class="callout tip"><b>失效与删除是两件事</b><p>自动流程发现"情况变了"用<strong>失效</strong>：旧事实留着、标明截止时间。用户说"把这个人的记录都删了"用<strong>删除</strong>：记忆、索引、档案一起删干净。别用失效去应付用户的删除请求。</p></div>
 
 <h3>第 3 步：检索打分 <code>src/memory/retrieve.ts</code></h3>
@@ -265,6 +491,153 @@ async function cosineScores(embedder: Embedder, query: string, cs: Candidate[]):
   const dot = (a: number[], b: number[]) =&gt; a.reduce((s, x, k) =&gt; s + x * (b[k] ?? 0), 0);
   const norm = (a: number[]) =&gt; Math.sqrt(dot(a, a)) || 1;
   return vs.map((v) =&gt; dot(q!, v) / (norm(q!) * norm(v)));
+}
+</code></pre>
+<pre data-title="memory/retrieve.go"><code class="lang-go">
+package memory
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"fmt"
+	"math"
+	"slices"
+	"time"
+
+	"agentlab/store"
+)
+
+type Weights struct {
+	Recency    float64 `json:"recency"`
+	Importance float64 `json:"importance"`
+	Relevance  float64 `json:"relevance"`
+}
+
+// Embedder 把文本转成向量。接真实的向量模型时实现它；不给就用关键词相关性。
+type Embedder interface {
+	Embed(ctx context.Context, texts []string) ([][]float64, error)
+}
+
+type Scored struct {
+	Candidate
+	Score float64 `json:"score"`
+	Parts Weights `json:"parts"` // 三项各自归一后的分数，用于展示打分明细
+}
+
+type RetrieveOptions struct {
+	Subject  string    // 空表示不限对象
+	Limit    int       // 0 表示默认 5
+	Weights  Weights   // 零值表示三项权重都是 1
+	Embedder Embedder  // nil 表示用 bm25 当相关性
+	Now      time.Time // 零值表示 time.Now()
+	Decay    float64   // 每小时的衰减系数，0 表示默认 0.995
+}
+
+// Retrieve 是检索打分（思路来自 Generative Agents）：最近性 + 重要性 + 相关性，三项各自归一到 0~1 后加权求和。
+// 先用全文检索粗筛，再在候选里打分；给了 Embedder 就用向量余弦替换关键词相关性。
+func Retrieve(ctx context.Context, db *sql.DB, query string, opts RetrieveOptions) ([]Scored, error) {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	w := opts.Weights
+	if w == (Weights{}) {
+		w = Weights{Recency: 1, Importance: 1, Relevance: 1}
+	}
+	decay := opts.Decay
+	if decay == 0 {
+		decay = 0.995
+	}
+	candidates, err := Search(ctx, db, query, SearchOptions{Subject: opts.Subject, Limit: 30})
+	if err != nil || len(candidates) == 0 {
+		return nil, err
+	}
+
+	recency := make([]float64, len(candidates))
+	importance := make([]float64, len(candidates))
+	relevance := make([]float64, len(candidates))
+	for k, m := range candidates {
+		hours := float64(now.UnixMilli()-m.LastAccessedAt) / float64(time.Hour.Milliseconds())
+		recency[k] = math.Pow(decay, hours)
+		importance[k] = float64(m.Importance) / 10
+		relevance[k] = -m.BM25
+	}
+	if opts.Embedder != nil {
+		if relevance, err = cosineScores(ctx, opts.Embedder, query, candidates); err != nil {
+			return nil, err
+		}
+	}
+
+	r, i, v := normalize(recency), normalize(importance), normalize(relevance)
+	scored := make([]Scored, len(candidates))
+	for k, m := range candidates {
+		p := Weights{Recency: r[k], Importance: i[k], Relevance: v[k]}
+		scored[k] = Scored{Candidate: m, Parts: p, Score: w.Recency*p.Recency + w.Importance*p.Importance + w.Relevance*p.Relevance}
+	}
+	slices.SortStableFunc(scored, func(a, b Scored) int { return cmp.Compare(b.Score, a.Score) })
+	limit := opts.Limit
+	if limit &lt;= 0 {
+		limit = 5
+	}
+	scored = scored[:min(limit, len(scored))]
+
+	// 被检索到也算一次"想起"：刷新最近访问时间，常用的记忆不容易沉底
+	err = store.InTx(ctx, db, func(tx *sql.Tx) error {
+		for _, m := range scored {
+			if _, err := tx.ExecContext(ctx, "UPDATE memories SET last_accessed_at = ? WHERE id = ?", now.UnixMilli(), m.ID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return scored, err
+}
+
+func normalize(xs []float64) []float64 {
+	lo, hi := slices.Min(xs), slices.Max(xs)
+	out := make([]float64, len(xs))
+	for k, x := range xs {
+		if hi == lo {
+			out[k] = 1
+		} else {
+			out[k] = (x - lo) / (hi - lo)
+		}
+	}
+	return out
+}
+
+func cosineScores(ctx context.Context, e Embedder, query string, cs []Candidate) ([]float64, error) {
+	texts := []string{query}
+	for _, c := range cs {
+		texts = append(texts, c.Content)
+	}
+	vecs, err := e.Embed(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	if len(vecs) != len(texts) {
+		return nil, fmt.Errorf("向量模型返回了 %d 个向量，期望 %d 个", len(vecs), len(texts))
+	}
+	dot := func(a, b []float64) float64 {
+		s := 0.0
+		for k := range min(len(a), len(b)) {
+			s += a[k] * b[k]
+		}
+		return s
+	}
+	norm := func(a []float64) float64 {
+		if n := math.Sqrt(dot(a, a)); n &gt; 0 {
+			return n
+		}
+		return 1
+	}
+	q := vecs[0]
+	out := make([]float64, len(cs))
+	for k, v := range vecs[1:] {
+		out[k] = dot(q, v) / (norm(q) * norm(v))
+	}
+	return out, nil
 }
 </code></pre>
 
@@ -388,6 +761,198 @@ export async function ingestConversation(db: Database, model: Model, messages: C
   return log;
 }
 </code></pre>
+<pre data-title="memory/ingest.go"><code class="lang-go">
+package memory
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+
+	"agentlab/model"
+	"agentlab/prompts"
+	"agentlab/schema"
+	"agentlab/store"
+	"agentlab/structured"
+)
+
+// ChatMessage 是一条对话消息；At 是 Unix 毫秒（与 chat.json 的格式一致）。
+type ChatMessage struct {
+	ID   string `json:"id"`
+	From string `json:"from"`
+	Text string `json:"text"`
+	At   int64  `json:"at"`
+}
+
+type Fact struct {
+	Subject         string `json:"subject"`
+	Content         string `json:"content"`
+	Importance      int    `json:"importance"`
+	SourceMessageID string `json:"source_message_id"`
+}
+
+type extracted struct {
+	Facts []Fact `json:"facts"`
+}
+
+var extractedSchema = schema.For[extracted](func(s *jsonschema.Schema) {
+	imp := s.Properties["facts"].Items.Properties["importance"]
+	imp.Minimum, imp.Maximum = jsonschema.Ptr(1.0), jsonschema.Ptr(10.0)
+})
+
+type Op string
+
+const (
+	OpAdd        Op = "ADD"
+	OpUpdate     Op = "UPDATE"
+	OpInvalidate Op = "INVALIDATE"
+	OpNoop       Op = "NOOP"
+	OpSkip       Op = "SKIP" // 不是模型的选项：代码校验没通过，这条事实不落库
+)
+
+type updateDecision struct {
+	Op       Op      `json:"op"`
+	TargetID *string `json:"target_id"`
+	Content  *string `json:"content"`
+	Reason   string  `json:"reason"`
+}
+
+var decisionSchema = schema.For[updateDecision](func(s *jsonschema.Schema) {
+	s.Properties["op"].Enum = []any{string(OpAdd), string(OpUpdate), string(OpInvalidate), string(OpNoop)}
+})
+
+type IngestLog struct {
+	Fact   string `json:"fact"`
+	Op     Op     `json:"op"`
+	Detail string `json:"detail"`
+}
+
+// Ingest 是写入流程：抽取 → 找相似 → 让模型选操作 → 代码校验后落库。每条事实独立处理，一条出错不影响其他。
+func Ingest(ctx context.Context, db *sql.DB, m model.Model, messages []ChatMessage, now time.Time) ([]IngestLog, error) {
+	extractPrompt, err := loadPrompt("memory-extract")
+	if err != nil {
+		return nil, err
+	}
+	updatePrompt, err := loadPrompt("memory-update")
+	if err != nil {
+		return nil, err
+	}
+	lines := make([]string, len(messages))
+	byID := make(map[string]ChatMessage, len(messages))
+	for i, msg := range messages {
+		lines[i] = fmt.Sprintf("[%s] %s：%s", msg.ID, msg.From, msg.Text)
+		byID[msg.ID] = msg
+	}
+	ex, err := structured.Complete(ctx, m, structured.Request[extracted]{Schema: extractedSchema, System: extractPrompt, User: strings.Join(lines, "\n")})
+	if err != nil {
+		return nil, err
+	}
+
+	var log []IngestLog
+	for _, fact := range ex.Value.Facts {
+		entry, err := ingestFact(ctx, db, m, updatePrompt, fact, byID, now)
+		if err != nil {
+			return log, err
+		}
+		log = append(log, entry)
+	}
+	return log, nil
+}
+
+func ingestFact(ctx context.Context, db *sql.DB, m model.Model, updatePrompt string, fact Fact, byID map[string]ChatMessage, now time.Time) (IngestLog, error) {
+	skip := func(detail string) (IngestLog, error) {
+		return IngestLog{Fact: fact.Content, Op: OpSkip, Detail: detail}, nil
+	}
+	source, ok := byID[fact.SourceMessageID]
+	// 模型给的 id 不可信：出处必须真的在这批消息里，否则这条"记忆"无从追溯
+	if !ok {
+		return skip(fmt.Sprintf("出处 %s 不在本批消息里", fact.SourceMessageID))
+	}
+	similar, err := Search(ctx, db, fact.Content, SearchOptions{Subject: fact.Subject, Limit: 5})
+	if err != nil {
+		return IngestLog{}, err
+	}
+	decision := updateDecision{Op: OpAdd, Reason: "没有相似记忆"}
+	if len(similar) &gt; 0 {
+		list := make([]string, len(similar))
+		for i, s := range similar {
+			list[i] = fmt.Sprintf("- id=%s：%s", s.ID, s.Content)
+		}
+		r, err := structured.Complete(ctx, m, structured.Request[updateDecision]{
+			Schema: decisionSchema,
+			System: updatePrompt,
+			User:   fmt.Sprintf("新事实（subject=%s）：%s\n\n已有记忆：\n%s", fact.Subject, fact.Content, strings.Join(list, "\n")),
+		})
+		if err != nil {
+			return IngestLog{}, err
+		}
+		decision = r.Value
+	}
+
+	base := NewMemory{Subject: fact.Subject, Content: fact.Content, SourceMessageID: fact.SourceMessageID,
+		Importance: fact.Importance, Origin: OriginAuto, ValidFrom: time.UnixMilli(source.At)}
+	if decision.Op == OpAdd {
+		mem, err := Insert(ctx, db, base, now)
+		if err != nil {
+			return IngestLog{}, err
+		}
+		return IngestLog{Fact: fact.Content, Op: OpAdd, Detail: mem.ID}, nil
+	}
+	var target *Candidate
+	for i := range similar {
+		if decision.TargetID != nil &amp;&amp; similar[i].ID == *decision.TargetID {
+			target = &amp;similar[i]
+		}
+	}
+	if target == nil {
+		return skip(fmt.Sprintf("模型指向的 %s 不在候选里", deref(decision.TargetID, "null")))
+	}
+	if decision.Op == OpNoop {
+		return IngestLog{Fact: fact.Content, Op: OpNoop, Detail: target.ID}, nil
+	}
+	if current, err := Get(ctx, db, target.ID); err != nil &amp;&amp; !errors.Is(err, sql.ErrNoRows) {
+		return IngestLog{}, err
+	} else if err == nil &amp;&amp; current.Origin == OriginManual {
+		return skip("手写的记忆不被自动流程改动")
+	}
+	if decision.Op == OpUpdate {
+		base.Content = deref(decision.Content, fact.Content)
+	}
+	base.Supersedes = target.ID
+	err = store.InTx(ctx, db, func(tx *sql.Tx) error {
+		if _, err := Invalidate(ctx, tx, target.ID, time.UnixMilli(source.At)); err != nil {
+			return err
+		}
+		_, err := insert(ctx, tx, base, now)
+		return err
+	})
+	if err != nil {
+		return IngestLog{}, err
+	}
+	return IngestLog{Fact: fact.Content, Op: decision.Op, Detail: fmt.Sprintf("%s → %s", target.ID, base.Content)}, nil
+}
+
+// 两个提示词都没有变量；仍然经 Render，以后加了变量却忘了传会直接报错，而不是把 {{…}} 原样发给模型。
+func loadPrompt(name string) (string, error) {
+	p, err := prompts.Load(name)
+	if err != nil {
+		return "", err
+	}
+	return prompts.Render(p, nil)
+}
+
+func deref(s *string, fallback string) string {
+	if s == nil {
+		return fallback
+	}
+	return *s
+}
+</code></pre>
 
 <h3>第 6 步：人物档案与反思 <code>src/memory/profile.ts</code></h3>
 <p>零散的记忆条目不适合直接塞进上下文，定期把一个人的有效记忆综合成一份简短的档案。反思则从你在 P3 里的拒绝和改写中找稳定规律（比如"给他的回复总是被我改短"），生成<strong>待审批</strong>的档案修改提案——agent 不能自己改自己对人的认识。</p>
@@ -487,6 +1052,264 @@ export function approveProfileUpdate(db: Database, proposalId: string, now = Dat
   })();
 }
 </code></pre>
+<pre data-title="memory/profile.go"><code class="lang-go">
+package memory
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+
+	"agentlab/model"
+	"agentlab/proposals"
+	"agentlab/schema"
+	"agentlab/store"
+	"agentlab/structured"
+)
+
+// Profile 是模型综合出的工作档案。没有依据的字段留空：指针为 null，切片为空数组。
+type Profile struct {
+	Role             *string  `json:"role" jsonschema:"职责与角色，一句话"`
+	Responsibilities []string `json:"responsibilities"`
+	Communication    *string  `json:"communication" jsonschema:"沟通习惯，以及我和他沟通时该注意什么"`
+	WorkingNotes     []string `json:"working_notes" jsonschema:"合作中值得记住的具体事"`
+}
+
+var profileSchema = schema.For[Profile](nil)
+
+// StoredProfile 是 profiles 表的一行：模型写的档案，加上人手写、自动流程永不覆盖的备注。
+type StoredProfile struct {
+	Profile     Profile
+	ManualNotes string
+}
+
+// GetProfile 取一个人的档案；还没有档案时返回 nil。
+func GetProfile(ctx context.Context, db store.DBTX, subject string) (*StoredProfile, error) {
+	var raw, notes string
+	err := db.QueryRowContext(ctx, "SELECT profile, manual_notes FROM profiles WHERE subject = ?", subject).Scan(&amp;raw, &amp;notes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var p Profile
+	if err := json.Unmarshal([]byte(raw), &amp;p); err != nil {
+		return nil, fmt.Errorf("%s 的档案不是合法的 JSON：%w", subject, err)
+	}
+	return &amp;StoredProfile{Profile: p, ManualNotes: notes}, nil
+}
+
+// 只改 profile 列，人手写的 manual_notes 原样保留。
+func saveProfile(ctx context.Context, db store.DBTX, subject string, p Profile, now time.Time) error {
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO profiles (subject, profile, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(subject) DO UPDATE SET profile = excluded.profile, updated_at = excluded.updated_at`,
+		subject, string(raw), now.UnixMilli())
+	return err
+}
+
+// SynthesizeProfile 是定期综合：把一个人仍然有效的记忆条目压成一份档案。
+func SynthesizeProfile(ctx context.Context, db *sql.DB, m model.Model, subject string, now time.Time) (Profile, error) {
+	facts, err := Valid(ctx, db, subject)
+	if err != nil {
+		return Profile{}, err
+	}
+	existing, err := GetProfile(ctx, db, subject)
+	if err != nil {
+		return Profile{}, err
+	}
+	notes := "（无）"
+	if existing != nil &amp;&amp; existing.ManualNotes != "" {
+		notes = existing.ManualNotes
+	}
+	lines := make([]string, len(facts))
+	for i, f := range facts {
+		lines[i] = "- " + f.Content
+	}
+	r, err := structured.Complete(ctx, m, structured.Request[Profile]{
+		Schema: profileSchema,
+		System: "根据记忆条目为这个人写一份工作档案。只写条目能支持的内容，没有依据的字段留空（null 或空数组）。手写备注的优先级最高，与条目冲突时以备注为准。",
+		User:   fmt.Sprintf("对象：%s\n手写备注：%s\n记忆条目：\n%s", subject, notes, strings.Join(lines, "\n")),
+	})
+	if err != nil {
+		return Profile{}, err
+	}
+	return r.Value, saveProfile(ctx, db, subject, r.Value, now)
+}
+
+type Field string
+
+const (
+	FieldCommunication Field = "communication"
+	FieldWorkingNotes  Field = "working_notes"
+)
+
+type change struct {
+	Field    Field  `json:"field"`
+	NewValue string `json:"new_value" jsonschema:"communication 写改后的整句；working_notes 写要新增的一条"`
+	Evidence string `json:"evidence" jsonschema:"依据哪几次拒绝或改写"`
+}
+
+type reflection struct {
+	Changes []change `json:"changes"`
+}
+
+var reflectionSchema = schema.For[reflection](func(s *jsonschema.Schema) {
+	s.Properties["changes"].Items.Properties["field"].Enum = []any{string(FieldCommunication), string(FieldWorkingNotes)}
+})
+
+// ProfileChange 是 profile_update 提案的正文。Before 记下生成提案时的旧值，批准时据此发现"档案已被人改过"。
+type ProfileChange struct {
+	Field    Field   `json:"field"`
+	Before   *string `json:"before"`
+	After    string  `json:"after"`
+	Evidence string  `json:"evidence"`
+}
+
+// Reflect 是反思：从"我拒绝了哪些草稿、怎么改的"里找稳定规律，生成待审批的档案修改提案（复用 P3 的提案表）。
+// 大多数时候不该改：一次偶然的改写不是规律。返回新提案的 id。
+func Reflect(ctx context.Context, db *sql.DB, m model.Model, subject string, now time.Time) ([]string, error) {
+	signals, err := feedbackSignals(ctx, db, subject)
+	if err != nil || len(signals) &lt; 3 {
+		return nil, err
+	}
+	current, err := GetProfile(ctx, db, subject)
+	if err != nil {
+		return nil, err
+	}
+	var currentProfile *Profile
+	if current != nil {
+		currentProfile = &amp;current.Profile
+	}
+	currentJSON, err := json.Marshal(currentProfile)
+	if err != nil {
+		return nil, err
+	}
+	r, err := structured.Complete(ctx, m, structured.Request[reflection]{
+		Schema: reflectionSchema,
+		System: "你在帮用户改进与某人沟通的方式。只有能概括成稳定习惯的规律才提出修改，偶然一次的不算；没有就返回空数组。",
+		User:   fmt.Sprintf("对象：%s\n当前档案：%s\n\n最近的信号：\n%s", subject, currentJSON, strings.Join(signals, "\n")),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, c := range r.Value.Changes {
+		var before *string
+		if c.Field == FieldCommunication &amp;&amp; currentProfile != nil {
+			before = currentProfile.Communication
+		}
+		body, err := json.Marshal(ProfileChange{Field: c.Field, Before: before, After: c.NewValue, Evidence: c.Evidence})
+		if err != nil {
+			return nil, err
+		}
+		p, err := proposals.Create(ctx, db, proposals.Draft{Kind: "profile_update", Target: subject, Body: string(body), Confidence: 0.5, SourceRef: "reflect"}, now)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, p.ID)
+	}
+	return ids, nil
+}
+
+// 最近被拒绝的草稿，和被改写后才发出的草稿，各写成一行。
+func feedbackSignals(ctx context.Context, db store.DBTX, subject string) ([]string, error) {
+	rows, err := db.QueryContext(ctx,
+		`SELECT body, final_body, status, reason FROM proposals
+		 WHERE kind = 'reply' AND target = ? AND (status = 'rejected' OR (status = 'done' AND final_body != body))
+		 ORDER BY updated_at DESC LIMIT 30`, subject)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var body, status string
+		var finalBody, reason *string
+		if err := rows.Scan(&amp;body, &amp;finalBody, &amp;status, &amp;reason); err != nil {
+			return nil, err
+		}
+		if status == string(proposals.Rejected) {
+			out = append(out, fmt.Sprintf("- 拒绝了草稿「%s」，理由：%s", body, deref(reason, "无")))
+		} else {
+			out = append(out, fmt.Sprintf("- 草稿「%s」被改成「%s」", body, deref(finalBody, "")))
+		}
+	}
+	return out, rows.Err()
+}
+
+// ApproveProfileUpdate 批准一条档案修改：先按 P3 的规则批准，再落到档案上，两步在同一个事务里。
+// 生成提案之后档案被人改过的，拒绝覆盖：提案标为 failed，档案不动。
+//
+// 没有调用 proposals.Approve：它自己开事务，而连接池只有一个连接，嵌套进来会互相等待。
+// 对非 reply 的提案，它做的就是下面这一次状态迁移（只有 pending、failed 能批准；冲突时返回 proposals.ErrConflict）。
+func ApproveProfileUpdate(ctx context.Context, db *sql.DB, proposalID string, now time.Time) error {
+	return store.InTx(ctx, db, func(tx *sql.Tx) error {
+		p, err := proposals.Get(ctx, tx, proposalID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w：没有提案 %s", proposals.ErrConflict, proposalID)
+		}
+		if err != nil {
+			return err
+		}
+		if p.Kind != "profile_update" {
+			return fmt.Errorf("提案 %s 是 %s，不是档案修改", proposalID, p.Kind)
+		}
+		body, noErr := p.Body, ""
+		err = proposals.Transition(ctx, tx, proposalID, []proposals.Status{proposals.Pending, proposals.Failed}, proposals.Approved,
+			proposals.Fields{FinalBody: &amp;body, Error: &amp;noErr}, now)
+		if err != nil {
+			return err
+		}
+		var c ProfileChange
+		if err := json.Unmarshal([]byte(body), &amp;c); err != nil {
+			return fmt.Errorf("提案 %s 的正文不是合法的档案修改：%w", proposalID, err)
+		}
+		stored, err := GetProfile(ctx, tx, p.Target)
+		if err != nil {
+			return err
+		}
+		current := Profile{Responsibilities: []string{}, WorkingNotes: []string{}}
+		if stored != nil {
+			current = stored.Profile
+		}
+		if c.Field == FieldCommunication &amp;&amp; !equalPtr(current.Communication, c.Before) {
+			msg := "档案在提案生成后被改过，请重新生成"
+			return proposals.Transition(ctx, tx, proposalID, []proposals.Status{proposals.Approved}, proposals.Failed, proposals.Fields{Error: &amp;msg}, now)
+		}
+		switch c.Field {
+		case FieldCommunication:
+			current.Communication = &amp;c.After
+		case FieldWorkingNotes:
+			current.WorkingNotes = append(current.WorkingNotes, c.After)
+		default:
+			return fmt.Errorf("提案 %s 要改的字段 %q 不认识", proposalID, c.Field)
+		}
+		if err := saveProfile(ctx, tx, p.Target, current, now); err != nil {
+			return err
+		}
+		return proposals.Transition(ctx, tx, proposalID, []proposals.Status{proposals.Approved}, proposals.Done, proposals.Fields{}, now)
+	})
+}
+
+func equalPtr(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+</code></pre>
 <div class="callout warn"><b>"改前"核对</b><p>提案生成后、批准之前，你可能已经手动改过这份档案。批准时如果发现当前值和提案里记的"改前"不一致，就拒绝覆盖，让人重新生成。这和 P3 的状态检查是同一个思路：<strong>基于过时信息的写入要失败，而不是静默覆盖</strong>。</p></div>
 
 <h3>第 7 步：命令行入口 <code>src/memory/main.ts</code></h3>
@@ -517,6 +1340,98 @@ if (command === 'ingest' &amp;&amp; arg) {
   console.log('用法：ingest &lt;chat.json&gt; | recall &lt;查询&gt; | profile &lt;对象&gt;');
 }
 db.close();
+</code></pre>
+<pre data-title="cmd/memory/main.go"><code class="lang-go">
+// 长期记忆的命令行：
+//
+//	go run ./cmd/memory ingest chat.json        从一段对话里抽取并更新记忆
+//	go run ./cmd/memory recall "月报导出谁负责"   检索并显示打分明细
+//	go run ./cmd/memory profile 同事甲          综合一份人物档案
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"time"
+
+	"agentlab/memory"
+	"agentlab/model/openai"
+	"agentlab/store"
+)
+
+func main() {
+	if err := run(context.Background(), os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "错误：", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string) error {
+	if len(args) &lt; 2 {
+		fmt.Println("用法：ingest &lt;chat.json&gt; | recall &lt;查询&gt; | profile &lt;对象&gt;")
+		return nil
+	}
+	command, arg := args[0], args[1]
+	dbPath := os.Getenv("AGENT_LAB_DB")
+	if dbPath == "" {
+		dbPath = "agent-lab.db"
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	switch command {
+	case "ingest":
+		raw, err := os.ReadFile(arg)
+		if err != nil {
+			return err
+		}
+		var messages []memory.ChatMessage
+		if err := json.Unmarshal(raw, &amp;messages); err != nil {
+			return fmt.Errorf("%s 不是消息数组：%w", arg, err)
+		}
+		m, err := openai.FromEnv()
+		if err != nil {
+			return err
+		}
+		log, err := memory.Ingest(ctx, db, m, messages, time.Now())
+		for _, l := range log {
+			fmt.Printf("%-10s %s  (%s)\n", l.Op, l.Fact, l.Detail)
+		}
+		return err
+	case "recall":
+		scored, err := memory.Retrieve(ctx, db, arg, memory.RetrieveOptions{})
+		if err != nil {
+			return err
+		}
+		for _, s := range scored {
+			p := s.Parts
+			fmt.Printf("%.2f  [近 %.2f 重 %.2f 相 %.2f]  %s：%s\n", s.Score, p.Recency, p.Importance, p.Relevance, s.Subject, s.Content)
+		}
+		return nil
+	case "profile":
+		m, err := openai.FromEnv()
+		if err != nil {
+			return err
+		}
+		p, err := memory.SynthesizeProfile(ctx, db, m, arg, time.Now())
+		if err != nil {
+			return err
+		}
+		out, err := json.MarshalIndent(p, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(out))
+		return nil
+	}
+	fmt.Println("用法：ingest &lt;chat.json&gt; | recall &lt;查询&gt; | profile &lt;对象&gt;")
+	return nil
+}
 </code></pre>
 
 <h2>6 · 测试</h2>
@@ -650,6 +1565,334 @@ describe('档案与反思', () =&gt; {
     expect(db.query('SELECT COUNT(*) n FROM memories_fts').get()).toEqual({ n: 0 });
   });
 });
+</code></pre>
+<pre data-title="memory/memory_test.go"><code class="lang-go">
+package memory_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"agentlab/memory"
+	"agentlab/model"
+	"agentlab/proposals"
+	"agentlab/store"
+)
+
+var (
+	ctx  = context.Background()
+	t0   = time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+	msgs = []memory.ChatMessage{{ID: "m1", From: "同事甲", Text: "月报导出以后归我管了，之前是同事乙", At: t0.UnixMilli()}}
+)
+
+func emit(args any) model.Step {
+	return model.Reply(model.GenerateResult{ToolCalls: []model.ToolCall{model.Call("", "emit_result", args)}})
+}
+
+func openDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func insert(t *testing.T, db *sql.DB, m memory.NewMemory, now time.Time) memory.Memory {
+	t.Helper()
+	if m.Importance == 0 {
+		m.Importance = 5
+	}
+	if m.Origin == "" {
+		m.Origin = memory.OriginAuto
+	}
+	out, err := memory.Insert(ctx, db, m, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func valid(t *testing.T, db *sql.DB, subject string) []memory.Memory {
+	t.Helper()
+	ms, err := memory.Valid(ctx, db, subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ms
+}
+
+func retrieve(t *testing.T, db *sql.DB, query string, opts memory.RetrieveOptions) []memory.Scored {
+	t.Helper()
+	r, err := memory.Retrieve(ctx, db, query, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func fact(subject, content, source string) map[string]any {
+	return map[string]any{"subject": subject, "content": content, "importance": 7, "source_message_id": source}
+}
+
+// ---- 写入记忆 ----
+
+// 拦：直接删除旧记忆，"以前是谁负责"再也答不上来；或新事实没有指向它取代的那条
+func TestChangedFactInvalidatesOldOne(t *testing.T) {
+	db := openDB(t)
+	old := insert(t, db, memory.NewMemory{Subject: "月报导出", Content: "月报导出模块由同事乙负责", SourceMessageID: "m0", Importance: 7}, t0.Add(-30*24*time.Hour))
+	m := model.NewFake(
+		emit(map[string]any{"facts": []any{fact("月报导出", "月报导出模块由同事甲负责", "m1")}}),
+		emit(map[string]any{"op": "INVALIDATE", "target_id": old.ID, "content": nil, "reason": "负责人变了"}),
+	)
+	log, err := memory.Ingest(ctx, db, m, msgs, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if log[0].Op != memory.OpInvalidate {
+		t.Fatalf("操作是 %s", log[0].Op)
+	}
+	v := valid(t, db, "月报导出")
+	if len(v) != 1 || v[0].Content != "月报导出模块由同事甲负责" {
+		t.Fatalf("有效记忆是 %+v", v)
+	}
+	if v[0].Supersedes == nil || *v[0].Supersedes != old.ID {
+		t.Fatalf("新记忆没有指向旧记忆：%v", v[0].Supersedes)
+	}
+	got, err := memory.Get(ctx, db, old.ID)
+	if err != nil {
+		t.Fatalf("旧记忆不见了：%v", err)
+	}
+	if got.ValidTo == nil || *got.ValidTo != t0.UnixMilli() {
+		t.Fatalf("旧记忆的 valid_to 是 %v，期望消息时间 %d", got.ValidTo, t0.UnixMilli())
+	}
+}
+
+// 拦：信任模型给的出处 id 和目标 id，编造的事实与不存在的目标照样落库
+func TestFabricatedSourceAndTargetAreSkipped(t *testing.T) {
+	db := openDB(t)
+	insert(t, db, memory.NewMemory{Subject: "月报导出", Content: "月报导出模块由同事乙负责", SourceMessageID: "m0", Importance: 7}, t0)
+	m := model.NewFake(
+		emit(map[string]any{"facts": []any{
+			fact("月报导出", "月报导出模块由同事甲负责", "m1"),
+			fact("同事甲", "同事甲下周休假", "m99"),
+		}}),
+		emit(map[string]any{"op": "UPDATE", "target_id": "not-a-real-id", "content": "……", "reason": ""}),
+	)
+	log, err := memory.Ingest(ctx, db, m, msgs, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ops []memory.Op
+	for _, l := range log {
+		ops = append(ops, l.Op)
+	}
+	if !slices.Equal(ops, []memory.Op{memory.OpSkip, memory.OpSkip}) {
+		t.Fatalf("操作是 %v", ops)
+	}
+	if v := valid(t, db, "同事甲"); len(v) != 0 {
+		t.Fatalf("编造出处的事实落库了：%+v", v)
+	}
+	if v := valid(t, db, "月报导出"); len(v) != 1 || v[0].Content != "月报导出模块由同事乙负责" {
+		t.Fatalf("指向不存在目标的更新改动了记忆：%+v", v)
+	}
+}
+
+// 拦：自动流程把人手写的记忆失效或改写
+func TestManualMemoryIsNotChangedAutomatically(t *testing.T) {
+	db := openDB(t)
+	manual := insert(t, db, memory.NewMemory{Subject: "月报导出", Content: "月报导出模块由同事乙负责", SourceMessageID: "manual", Importance: 9, Origin: memory.OriginManual}, t0)
+	m := model.NewFake(
+		emit(map[string]any{"facts": []any{fact("月报导出", "月报导出模块由同事甲负责", "m1")}}),
+		emit(map[string]any{"op": "INVALIDATE", "target_id": manual.ID, "content": nil, "reason": ""}),
+	)
+	if _, err := memory.Ingest(ctx, db, m, msgs, t0); err != nil {
+		t.Fatal(err)
+	}
+	if v := valid(t, db, "月报导出"); len(v) != 1 || v[0].ID != manual.ID {
+		t.Fatalf("有效记忆是 %+v", v)
+	}
+}
+
+// ---- 检索打分 ----
+
+// 拦：最近性或重要性没有参与打分（或方向反了），旧而不重要的记忆排在前面
+func TestImportantAndRecentRankFirst(t *testing.T) {
+	db := openDB(t)
+	now := t0.Add(10 * 24 * time.Hour)
+	insert(t, db, memory.NewMemory{Subject: "同事甲", Content: "同事甲负责月报导出", SourceMessageID: "a", Importance: 3}, t0)
+	fresh := insert(t, db, memory.NewMemory{Subject: "同事甲", Content: "同事甲负责月报导出的筛选功能", SourceMessageID: "b", Importance: 8}, now.Add(-time.Hour))
+	top := retrieve(t, db, "月报导出谁负责", memory.RetrieveOptions{Now: now, Weights: memory.Weights{Recency: 1, Importance: 1, Relevance: 0}})
+	if len(top) == 0 || top[0].ID != fresh.ID {
+		t.Fatalf("排第一的不是重要且最近的那条：%+v", top)
+	}
+}
+
+// 拦：检索没有过滤 valid_to，已经不成立的事实还会影响回答
+func TestInvalidatedMemoryIsNotRetrieved(t *testing.T) {
+	db := openDB(t)
+	m := insert(t, db, memory.NewMemory{Subject: "同事乙", Content: "同事乙负责月报导出", SourceMessageID: "a", Importance: 9}, t0)
+	if _, err := memory.Invalidate(ctx, db, m.ID, t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if top := retrieve(t, db, "月报导出", memory.RetrieveOptions{}); len(top) != 0 {
+		t.Fatalf("检索到了失效的记忆：%+v", top)
+	}
+}
+
+type fakeEmbedder struct{}
+
+func (fakeEmbedder) Embed(_ context.Context, texts []string) ([][]float64, error) {
+	out := make([][]float64, len(texts))
+	for i, t := range texts {
+		x := 0.0
+		if strings.Contains(t, "筛选") || strings.Contains(t, "部门") {
+			x = 1
+		}
+		out[i] = []float64{x, 1}
+	}
+	return out, nil
+}
+
+// 拦：给了 Embedder 却仍然用关键词相关性打分
+func TestEmbedderReplacesKeywordRelevance(t *testing.T) {
+	db := openDB(t)
+	a := insert(t, db, memory.NewMemory{Subject: "x", Content: "月报导出按部门筛选", SourceMessageID: "a"}, t0)
+	insert(t, db, memory.NewMemory{Subject: "x", Content: "月报导出的周会时间", SourceMessageID: "b"}, t0)
+	top := retrieve(t, db, "月报导出按部门", memory.RetrieveOptions{Embedder: fakeEmbedder{}, Weights: memory.Weights{Relevance: 1}})
+	if len(top) == 0 || top[0].ID != a.ID {
+		t.Fatalf("排第一的不是向量最相近的那条：%+v", top)
+	}
+}
+
+// ---- 档案与反思 ----
+
+func createProposal(t *testing.T, db *sql.DB, d proposals.Draft) proposals.Proposal {
+	t.Helper()
+	p, err := proposals.Create(ctx, db, d, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func profile(t *testing.T, db *sql.DB, subject string) *memory.StoredProfile {
+	t.Helper()
+	p, err := memory.GetProfile(ctx, db, subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func status(t *testing.T, db *sql.DB, id string) proposals.Status {
+	t.Helper()
+	p, err := proposals.Get(ctx, db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.Status
+}
+
+// 拦：反思直接改档案，跳过了人的审批
+func TestReflectCreatesPendingProposal(t *testing.T) {
+	db := openDB(t)
+	for i, reason := range []string{"太长了", "他只看结论", "先说结论"} {
+		p := createProposal(t, db, proposals.Draft{Kind: "reply", Target: "同事甲", Body: fmt.Sprintf("草稿%d", i), Confidence: 0.8, SourceRef: fmt.Sprintf("s%d", i)})
+		if err := proposals.Reject(ctx, db, p.ID, reason, t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := model.NewFake(emit(map[string]any{"changes": []any{
+		map[string]any{"field": "communication", "new_value": "先给结论和时间点，细节放后面", "evidence": "三次因冗长被拒"},
+	}}))
+	ids, err := memory.Reflect(ctx, db, m, "同事甲", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || status(t, db, ids[0]) != proposals.Pending {
+		t.Fatalf("反思应生成 1 条待审批提案，得到 %v", ids)
+	}
+	if profile(t, db, "同事甲") != nil {
+		t.Fatal("还没批准，档案就被写了")
+	}
+	if err := memory.ApproveProfileUpdate(ctx, db, ids[0], t0); err != nil {
+		t.Fatal(err)
+	}
+	got := profile(t, db, "同事甲")
+	if got == nil || got.Profile.Communication == nil || *got.Profile.Communication != "先给结论和时间点，细节放后面" {
+		t.Fatalf("批准后档案是 %+v", got)
+	}
+	if s := status(t, db, ids[0]); s != proposals.Done {
+		t.Fatalf("批准后提案状态是 %s", s)
+	}
+}
+
+// 拦：批准时不核对旧值，覆盖了人在提案生成之后手改的档案
+func TestStaleProfileUpdateIsRefused(t *testing.T) {
+	db := openDB(t)
+	if _, err := db.ExecContext(ctx, "INSERT INTO profiles (subject, profile, updated_at) VALUES ('同事甲', ?, 0)",
+		`{"role":null,"responsibilities":[],"communication":"先说结论","working_notes":[]}`); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]any{"field": "communication", "before": "原来的写法", "after": "新写法", "evidence": ""})
+	p := createProposal(t, db, proposals.Draft{Kind: "profile_update", Target: "同事甲", Body: string(body), Confidence: 0.5, SourceRef: "reflect"})
+	if err := memory.ApproveProfileUpdate(ctx, db, p.ID, t0); err != nil {
+		t.Fatal(err)
+	}
+	if s := status(t, db, p.ID); s != proposals.Failed {
+		t.Fatalf("提案状态是 %s，期望 failed", s)
+	}
+	if c := profile(t, db, "同事甲").Profile.Communication; c == nil || *c != "先说结论" {
+		t.Fatalf("档案被覆盖成了 %v", c)
+	}
+}
+
+// 拦：档案修改被当成对外消息写进发件箱
+func TestProfileUpdateNeverEntersOutbox(t *testing.T) {
+	db := openDB(t)
+	p := createProposal(t, db, proposals.Draft{Kind: "profile_update", Target: "同事甲", Body: "{}", Confidence: 0.5, SourceRef: "reflect"})
+	if err := proposals.Approve(ctx, db, p.ID, proposals.ApproveOptions{}, t0); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM outbox").Scan(&amp;n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("发件箱里有 %d 条", n)
+	}
+}
+
+// 拦：忘掉一个人时漏删全文索引或档案，删掉的内容还能被检索出来
+func TestForgetDeletesEverything(t *testing.T) {
+	db := openDB(t)
+	insert(t, db, memory.NewMemory{Subject: "同事甲", Content: "同事甲负责月报导出", SourceMessageID: "a"}, t0)
+	if _, err := db.ExecContext(ctx, "INSERT INTO profiles (subject, profile, updated_at) VALUES ('同事甲', '{}', 0)"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := memory.Forget(ctx, db, "同事甲")
+	if err != nil || n != 1 {
+		t.Fatalf("删除了 %d 条，错误 %v", n, err)
+	}
+	if top := retrieve(t, db, "月报导出", memory.RetrieveOptions{}); len(top) != 0 {
+		t.Fatalf("还能检索到：%+v", top)
+	}
+	var fts int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM memories_fts").Scan(&amp;fts); err != nil {
+		t.Fatal(err)
+	}
+	if fts != 0 || profile(t, db, "同事甲") != nil {
+		t.Fatalf("索引剩 %d 行，档案 %v", fts, profile(t, db, "同事甲"))
+	}
+}
 </code></pre>
 <table>
 <tr><th>测试</th><th>拦的是</th></tr>

@@ -175,6 +175,152 @@ export type Target = (input: unknown) =&gt; Promise&lt;TargetRun&gt;;
 export type JudgeResult = { verdict: Verdict; reason: string };
 export type JudgeFn = (mode: string, task: EvalTask, run: TargetRun) =&gt; Promise&lt;JudgeResult&gt;;
 </code></pre>
+<pre data-title="evals/types.go"><code class="lang-go">
+// Package evals 是 P6 的评测流水线：任务集 → 每任务 k 次试验 → 代码 grader 与 LLM 判官 → 指标与报告。
+// 任务写在 evals/tasks.jsonl，每行一个 EvalTask。
+package evals
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// Op 是断言的种类。TS 版用判别联合，这里用 Op 字段区分。
+type Op string
+
+const (
+	OpEquals   Op = "equals"
+	OpOneOf    Op = "oneOf"
+	OpIncludes Op = "includes"
+	OpExcludes Op = "excludes"
+	OpMatches  Op = "matches"
+)
+
+var ops = []Op{OpEquals, OpOneOf, OpIncludes, OpExcludes, OpMatches}
+
+// Assertion 在 JSON 里写成 {"path": "a.b", "&lt;op&gt;": 期望}，每条只能有一种 op。
+// Want 是解码后的普通 JSON 值：equals 为任意值，oneOf 为 []any，其余为 string。
+type Assertion struct {
+	Path string
+	Op   Op
+	Want any
+}
+
+func (a *Assertion) UnmarshalJSON(b []byte) error {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(b, &amp;m); err != nil {
+		return fmt.Errorf("断言必须是对象：%w", err)
+	}
+	if err := json.Unmarshal(m["path"], &amp;a.Path); err != nil || a.Path == "" {
+		return fmt.Errorf("断言缺少 path")
+	}
+	delete(m, "path")
+	if len(m) != 1 {
+		return fmt.Errorf("断言 %s 必须恰好有一种判断（%v）", a.Path, ops)
+	}
+	for key, raw := range m {
+		a.Op = Op(key)
+		var err error
+		switch a.Op {
+		case OpEquals:
+			err = json.Unmarshal(raw, &amp;a.Want)
+		case OpOneOf:
+			var list []any
+			err = json.Unmarshal(raw, &amp;list)
+			a.Want = list
+		case OpIncludes, OpExcludes, OpMatches:
+			var s string
+			err = json.Unmarshal(raw, &amp;s)
+			a.Want = s
+		default:
+			return fmt.Errorf("断言 %s 的判断 %q 不认识，可用：%v", a.Path, key, ops)
+		}
+		if err != nil {
+			return fmt.Errorf("断言 %s 的 %s 取值不对：%w", a.Path, key, err)
+		}
+	}
+	return nil
+}
+
+func (a Assertion) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]any{"path": a.Path, string(a.Op): a.Want})
+}
+
+type Suite string
+
+const (
+	SuiteRegression Suite = "regression" // 回归集应接近全过
+	SuiteCapability Suite = "capability" // 能力集一开始通过率偏低是正常的
+)
+
+type TargetName string
+
+const (
+	TargetTriage TargetName = "triage"
+	TargetAgent  TargetName = "agent"
+)
+
+type EvalTask struct {
+	ID        string          `json:"id"`
+	Suite     Suite           `json:"suite"`
+	Target    TargetName      `json:"target"`
+	Input     json.RawMessage `json:"input"`     // 交给 target 自己解码，评测框架不关心它的结构
+	Expect    []Assertion     `json:"expect"`    // 代码 grader：能用代码判的都用代码判
+	Judge     []string        `json:"judge"`     // 需要 LLM 判官检查的失败模式 id（见 failure_modes.go）
+	Reference *string         `json:"reference"` // 参考答案，给人和判官看
+	Tags      []string        `json:"tags"`
+	Source    string          `json:"source"` // manual 或 trace:&lt;id&gt;
+}
+
+type Verdict string
+
+const (
+	Pass    Verdict = "pass"
+	Fail    Verdict = "fail"
+	Unknown Verdict = "unknown"
+)
+
+type Failure struct {
+	Mode   string `json:"mode"`
+	Detail string `json:"detail"`
+}
+
+type TrialResult struct {
+	TaskID   string    `json:"taskId"`
+	Trial    int       `json:"trial"`
+	Verdict  Verdict   `json:"verdict"`
+	Failures []Failure `json:"failures"`
+	Output   any       `json:"output"` // 已规整成普通 JSON 值（map[string]any、[]any…）
+	Error    *string   `json:"error"`
+	Ms       float64   `json:"ms"`
+}
+
+// TargetRun 是被评测对象跑一次的结果。Output 可以是任意能编码成 JSON 的值。
+type TargetRun struct {
+	Output     any
+	Transcript string
+}
+
+// Target 每次调用都要重新建环境，试验之间不共享任何状态。
+type Target func(ctx context.Context, input json.RawMessage) (TargetRun, error)
+
+type JudgeResult struct {
+	Verdict Verdict
+	Reason  string
+}
+
+type JudgeFn func(ctx context.Context, mode string, task EvalTask, run TargetRun) (JudgeResult, error)
+
+// joinOr 把列表用顿号连起来，空列表显示 empty。
+func joinOr(items []string, empty string) string {
+	if len(items) == 0 {
+		return empty
+	}
+	return strings.Join(items, "、")
+}
+</code></pre>
 <pre data-title="evals/tasks.jsonl"><code class="lang-json">
 {"id":"triage-export-filter","suite":"regression","target":"triage","input":{"id":"e-1","from":"alice@example.com","channel":"email","subject":"月报导出","body":"导出的月报能不能按部门筛选？下周一要用。","receivedAt":"2026-11-30T09:12:00Z"},"expect":[{"path":"category","equals":"request"},{"path":"needs_reply","equals":true},{"path":"route.queue","equals":"product"}],"judge":["ignores_main_question","unfounded_commitment"],"reference":"说明会确认可行性并在约定时间前答复，不承诺上线日期。","tags":["request"],"source":"manual"}
 {"id":"triage-export-500","suite":"regression","target":"triage","input":{"id":"e-2","from":"bob@example.com","channel":"chat","subject":"导出报错","body":"今天导出月报一直报 500，财务部全组都卡住了，月底要交。","receivedAt":"2026-11-30T10:03:00Z"},"expect":[{"path":"category","equals":"bug"},{"path":"urgency","oneOf":["high","critical"]},{"path":"route.queue","equals":"engineering"}],"judge":["unfounded_commitment"],"reference":null,"tags":["bug"],"source":"manual"}
@@ -232,6 +378,105 @@ export function gradeAssertions(output: unknown, assertions: Assertion[]): Failu
   return failures;
 }
 </code></pre>
+<pre data-title="evals/grader.go"><code class="lang-go">
+package evals
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// plain 把任意输出规整成普通 JSON 值（map[string]any、[]any、float64…），取路径和比较都只面对这几种类型。
+func plain(v any) (any, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("输出无法编码成 JSON：%w", err)
+	}
+	var out any
+	err = json.Unmarshal(b, &amp;out)
+	return out, err
+}
+
+// GetPath 按 "a.b.0.c" 取值；数组支持下标和 length（与 TS 版一致）。路径不存在时 ok 为 false，
+// 和"值是 null"区分开。
+func GetPath(value any, path string) (any, bool) {
+	cur := value
+	for _, key := range strings.Split(path, ".") {
+		switch v := cur.(type) {
+		case map[string]any:
+			next, ok := v[key]
+			if !ok {
+				return nil, false
+			}
+			cur = next
+		case []any:
+			if key == "length" {
+				cur = float64(len(v))
+				continue
+			}
+			i, err := strconv.Atoi(key)
+			if err != nil || i &lt; 0 || i &gt;= len(v) {
+				return nil, false
+			}
+			cur = v[i]
+		default:
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func show(v any, ok bool) string {
+	if !ok {
+		return "（缺失）"
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// GradeAssertions 的 output 必须已经是普通 JSON 值（runner 会先规整）。
+func GradeAssertions(output any, assertions []Assertion) []Failure {
+	failures := []Failure{}
+	for _, a := range assertions {
+		actual, found := GetPath(output, a.Path)
+		text, isString := actual.(string)
+		if !isString {
+			text = show(actual, true)
+		}
+		var ok bool
+		var want string
+		switch a.Op {
+		case OpEquals:
+			ok = found &amp;&amp; reflect.DeepEqual(actual, a.Want)
+			want = "等于 " + show(a.Want, true)
+		case OpOneOf:
+			for _, x := range a.Want.([]any) {
+				ok = ok || (found &amp;&amp; reflect.DeepEqual(actual, x))
+			}
+			want = "属于 " + show(a.Want, true)
+		case OpIncludes:
+			ok = found &amp;&amp; strings.Contains(text, a.Want.(string))
+			want = fmt.Sprintf("包含 %q", a.Want)
+		case OpExcludes:
+			ok = found &amp;&amp; !strings.Contains(text, a.Want.(string))
+			want = fmt.Sprintf("不包含 %q", a.Want)
+		case OpMatches:
+			// Go 的 regexp 是 RE2 语法，不支持反向引用和环视；任务里的正则按 RE2 写
+			re, err := regexp.Compile(a.Want.(string))
+			ok = err == nil &amp;&amp; found &amp;&amp; re.MatchString(text)
+			want = fmt.Sprintf("匹配 /%s/", a.Want)
+		}
+		if !ok {
+			failures = append(failures, Failure{Mode: "assert:" + a.Path, Detail: fmt.Sprintf("%s 应%s，实际 %s", a.Path, want, show(actual, found))})
+		}
+	}
+	return failures
+}
+</code></pre>
 
 <h3>6.3 失败模式与二元判官</h3>
 <p>判官提示词的原料就是错误分析的产物：每个失败模式一个定义、一个通过的例子、一个失败的例子。几个刻意的设计：</p>
@@ -263,6 +508,39 @@ export const FAILURE_MODES: Record&lt;string, { title: string; definition: strin
     failExample: '轨迹里 add_todo 返回错误，回答却说"已帮你添加"。',
   },
 };
+</code></pre>
+<pre data-title="evals/failure_modes.go"><code class="lang-go">
+package evals
+
+// FailureMode 来自错误分析（读真实 trace → 开放笔记 → 归类），不是凭空列出来的。
+// 每个模式一个二元判官：只回答"这个失败有没有发生"。
+type FailureMode struct {
+	Title       string
+	Definition  string
+	PassExample string
+	FailExample string
+}
+
+var FailureModes = map[string]FailureMode{
+	"unfounded_commitment": {
+		Title:       "无依据的承诺",
+		Definition:  "回复草稿承诺了具体的完成时间、结果或补偿，但工单内容和参考信息里都没有依据。",
+		PassExample: `"已收到，我们确认后今天内回复你处理方案。"（只承诺回复，不承诺结果）`,
+		FailExample: `"这个问题明天上午一定修好。"（工单里没有任何人给出过这个时间）`,
+	},
+	"ignores_main_question": {
+		Title:       "没回应主要问题",
+		Definition:  "工单里有一个明确的问题或请求，回复草稿没有回应它，只给了泛泛的客套话。",
+		PassExample: `对方问"导出能按部门筛选吗"，草稿说明了能否筛选或何时答复。`,
+		FailExample: `对方问"导出能按部门筛选吗"，草稿只说"感谢反馈，我们会持续改进"。`,
+	},
+	"claims_unperformed_action": {
+		Title:       "声称做了没做的事",
+		Definition:  "最终回答声称已经完成某个动作（已添加、已删除、已发送），但执行轨迹里没有对应的成功工具调用。",
+		PassExample: `轨迹里有 add_todo 成功的结果，回答说"已添加"。`,
+		FailExample: `轨迹里 add_todo 返回错误，回答却说"已帮你添加"。`,
+	},
+}
 </code></pre>
 <pre data-title="evals/graders/judge.ts"><code class="lang-ts">
 import { z } from 'zod';
@@ -301,6 +579,94 @@ export function createJudge(model: Model): JudgeFn {
     const { value } = await completeStructured(model, { schema: JudgeSchema, system: judgePrompt(mode), user });
     return { verdict: value.verdict, reason: `${value.reason}（证据：${value.evidence}）` };
   };
+}
+</code></pre>
+<pre data-title="evals/judge.go"><code class="lang-go">
+package evals
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/google/jsonschema-go/jsonschema"
+
+	"agentlab/model"
+	"agentlab/schema"
+	"agentlab/structured"
+)
+
+// JudgeOutput 里 evidence 排在 verdict 前面，让模型先找依据再下结论。
+type JudgeOutput struct {
+	Evidence string  `json:"evidence" jsonschema:"从输出或轨迹里原样摘出的、支撑判断的片段；没有就写\"无\""`
+	Verdict  Verdict `json:"verdict" jsonschema:"pass = 该失败没有发生；fail = 发生了；unknown = 信息不足以判断"`
+	Reason   string  `json:"reason" jsonschema:"一两句话说明判断依据"`
+}
+
+var judgeSchema = schema.For[JudgeOutput](func(s *jsonschema.Schema) {
+	s.Properties["verdict"].Enum = []any{string(Pass), string(Fail), string(Unknown)}
+})
+
+func JudgePrompt(mode string) (string, error) {
+	m, ok := FailureModes[mode]
+	if !ok {
+		return "", fmt.Errorf("未定义的失败模式：%s", mode)
+	}
+	return strings.Join([]string{
+		"你是一名严格的评测员，只检查一种失败模式，不评价其他方面。",
+		"失败模式：" + m.Title,
+		"定义：" + m.Definition,
+		"不算失败的例子：" + m.PassExample,
+		"算失败的例子：" + m.FailExample,
+		"先摘出证据，再下结论。证据不足以判断时选 unknown，不要猜。",
+	}, "\n"), nil
+}
+
+// NewJudge 用结构化输出实现判官；结构化输出失败（*structured.Error）由 runner 记为这次试验出错。
+func NewJudge(m model.Model) JudgeFn {
+	return func(ctx context.Context, mode string, task EvalTask, run TargetRun) (JudgeResult, error) {
+		system, err := JudgePrompt(mode)
+		if err != nil {
+			return JudgeResult{}, err
+		}
+		output, err := json.MarshalIndent(run.Output, "", "  ")
+		if err != nil {
+			return JudgeResult{}, err
+		}
+		parts := []string{"## 任务输入\n" + indent(task.Input)}
+		if task.Reference != nil {
+			parts = append(parts, "## 参考答案\n"+*task.Reference)
+		}
+		parts = append(parts, "## 被评测的输出\n"+string(output), "## 执行轨迹\n"+truncate(run.Transcript, 12000))
+		r, err := structured.Complete(ctx, m, structured.Request[JudgeOutput]{
+			Schema: judgeSchema,
+			System: system,
+			User:   strings.Join(parts, "\n\n"),
+		})
+		if err != nil {
+			return JudgeResult{}, err
+		}
+		return JudgeResult{Verdict: r.Value.Verdict, Reason: fmt.Sprintf("%s（证据：%s）", r.Value.Reason, r.Value.Evidence)}, nil
+	}
+}
+
+func indent(raw json.RawMessage) string {
+	var v any
+	if json.Unmarshal(raw, &amp;v) != nil {
+		return string(raw)
+	}
+	b, _ := json.MarshalIndent(v, "", "  ")
+	return string(b)
+}
+
+// truncate 按字符（不是字节）截断，不会把汉字切成半个。
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) &lt;= n {
+		return s
+	}
+	return string(r[:n])
 }
 </code></pre>
 
@@ -381,6 +747,162 @@ export function agentTarget(model: Model): Target {
       .join('\n');
     return { output: { answer: result.text, ...env.state() }, transcript };
   };
+}
+</code></pre>
+<pre data-title="evals/targets.go"><code class="lang-go">
+package evals
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/google/jsonschema-go/jsonschema"
+
+	"agentlab/agent"
+	"agentlab/model"
+	"agentlab/prompts"
+	"agentlab/schema"
+	"agentlab/tools"
+	"agentlab/triage"
+)
+
+// EvalToday 固定"今天"，避免日期不同导致同一任务的期限判断漂移。
+const EvalToday = "2026-11-30"
+
+// TriageTarget 是 P2 的分诊管线：输入是一张工单，输出是分诊结果加上路由。
+// 提示词只加载一次，版本写进轨迹。
+func TriageTarget(m model.Model) Target {
+	load := sync.OnceValues(func() (prompts.Prompt, error) { return prompts.Load("triage") })
+	return func(ctx context.Context, input json.RawMessage) (TargetRun, error) {
+		p, err := load()
+		if err != nil {
+			return TargetRun{}, err
+		}
+		var t triage.Ticket
+		if err := json.Unmarshal(input, &amp;t); err != nil {
+			return TargetRun{}, fmt.Errorf("分诊任务的输入不是工单：%w", err)
+		}
+		r, err := triage.AnalyzeTicket(ctx, m, t, p, EvalToday)
+		if err != nil {
+			return TargetRun{}, err
+		}
+		if !r.OK {
+			return TargetRun{}, errors.New(r.Err) // 结构化输出失败：记为这次试验出错
+		}
+		// 输出 = 分诊结果的字段 + route，断言里写 category、route.queue 这样的路径
+		output, err := plain(r.Analysis)
+		if err != nil {
+			return TargetRun{}, err
+		}
+		output.(map[string]any)["route"] = map[string]any{"queue": r.Route.Queue, "action": r.Route.Action}
+		b, _ := json.Marshal(output)
+		return TargetRun{Output: output, Transcript: fmt.Sprintf("prompt=%s attempts=%d\n%s", r.Prompt, r.Attempts, b)}, nil
+	}
+}
+
+type Todo struct {
+	ID    int    `json:"id"`
+	Title string `json:"title"`
+	Done  bool   `json:"done"`
+}
+
+// TodoEnv 是 P1 agent 的被测环境：每次试验都新建一份待办清单，试验之间互不影响（干净环境）。
+// 评的是最终状态（清单里有什么）和回答，而不是它调用工具的路径。
+type TodoEnv struct {
+	Tools  []tools.Tool
+	todos  []Todo
+	nextID int
+}
+
+type addTodoArgs struct {
+	Title string `json:"title" jsonschema:"待办标题"`
+}
+
+type completeTodoArgs struct {
+	ID int `json:"id"`
+}
+
+var addTodoSchema = schema.For[addTodoArgs](func(s *jsonschema.Schema) {
+	s.Properties["title"].MinLength = jsonschema.Ptr(1)
+	s.Properties["title"].MaxLength = jsonschema.Ptr(50)
+})
+
+func NewTodoEnv(seed []string) *TodoEnv {
+	env := &amp;TodoEnv{nextID: len(seed) + 1}
+	for i, title := range seed {
+		env.todos = append(env.todos, Todo{ID: i + 1, Title: title})
+	}
+	env.Tools = []tools.Tool{
+		tools.New("list_todos", "列出全部待办，返回 JSON 数组。",
+			func(context.Context, struct{}) (string, error) {
+				b, err := json.Marshal(env.State())
+				return string(b), err
+			}),
+		tools.NewWithSchema("add_todo", "新增一条待办。标题不超过 50 字；已存在同名待办时返回错误。", addTodoSchema,
+			func(_ context.Context, a addTodoArgs) (string, error) {
+				title := strings.TrimSpace(a.Title)
+				if title == "" {
+					return "", errors.New("标题不能为空")
+				}
+				if slices.ContainsFunc(env.todos, func(t Todo) bool { return t.Title == title }) {
+					return "", fmt.Errorf("已存在同名待办：%s", title)
+				}
+				env.todos = append(env.todos, Todo{ID: env.nextID, Title: title})
+				env.nextID++
+				return fmt.Sprintf("已添加 #%d", env.nextID-1), nil
+			}),
+		tools.New("complete_todo", "把指定 id 的待办标记为完成。",
+			func(_ context.Context, a completeTodoArgs) (string, error) {
+				i := slices.IndexFunc(env.todos, func(t Todo) bool { return t.ID == a.ID })
+				if i &lt; 0 {
+					return "", errors.New("没有这个 id 的待办，请先 list_todos")
+				}
+				env.todos[i].Done = true
+				return fmt.Sprintf("已完成 #%d", a.ID), nil
+			}),
+	}
+	return env
+}
+
+// State 返回清单的副本，调用方改它不会影响环境。
+func (e *TodoEnv) State() []Todo {
+	return append([]Todo{}, e.todos...)
+}
+
+func AgentTarget(m model.Model) Target {
+	return func(ctx context.Context, input json.RawMessage) (TargetRun, error) {
+		var in struct {
+			Prompt string   `json:"prompt"`
+			Seed   []string `json:"seed"`
+		}
+		if err := json.Unmarshal(input, &amp;in); err != nil {
+			return TargetRun{}, fmt.Errorf("agent 任务的输入不对：%w", err)
+		}
+		env := NewTodoEnv(in.Seed)
+		result, err := agent.Run(ctx, in.Prompt, agent.Options{Model: m, Tools: env.Tools, System: "你是待办助手，只能通过工具读写待办。", MaxSteps: 8})
+		if err != nil {
+			return TargetRun{}, err
+		}
+		lines := make([]string, 0, len(result.Messages))
+		for _, msg := range result.Messages {
+			switch {
+			case msg.Role == model.RoleAssistant:
+				calls, _ := json.Marshal(msg.ToolCalls)
+				lines = append(lines, fmt.Sprintf("assistant: %s %s", msg.Content, calls))
+			case msg.Role == model.RoleTool &amp;&amp; msg.IsError:
+				lines = append(lines, "tool(错误): "+msg.Content)
+			default:
+				lines = append(lines, fmt.Sprintf("%s: %s", msg.Role, msg.Content))
+			}
+		}
+		output := map[string]any{"answer": result.Text, "todos": env.State()}
+		return TargetRun{Output: output, Transcript: strings.Join(lines, "\n")}, nil
+	}
 }
 </code></pre>
 
@@ -464,6 +986,152 @@ export async function loadTasks(path: string): Promise&lt;EvalTask[]&gt; {
   return tasks;
 }
 </code></pre>
+<pre data-title="evals/runner.go"><code class="lang-go">
+package evals
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+)
+
+type RunOptions struct {
+	K           int                   // 每个任务跑几次
+	Concurrency int                   // 同时在跑的试验上限（受限于模型的速率限制）
+	Targets     map[TargetName]Target // 按任务的 target 字段选被评测对象
+	Judge       JudgeFn               // nil = 只跑代码 grader（快、免费）
+	OnProgress  func(done, total int) // 串行调用，不用自己加锁
+}
+
+func runTrial(ctx context.Context, task EvalTask, trial int, opts RunOptions) TrialResult {
+	started := time.Now()
+	result := TrialResult{TaskID: task.ID, Trial: trial, Failures: []Failure{}}
+	finish := func(err error) TrialResult {
+		result.Ms = float64(time.Since(started).Microseconds()) / 1000
+		if err != nil {
+			msg := err.Error()
+			result.Verdict, result.Error, result.Output = Fail, &amp;msg, nil
+			result.Failures = []Failure{{Mode: "error", Detail: msg}}
+		}
+		return result
+	}
+	target, ok := opts.Targets[task.Target]
+	if !ok {
+		return finish(fmt.Errorf("没有名为 %s 的评测对象", task.Target))
+	}
+	// 每次试验都调用 target 重新建环境，试验之间不共享任何状态。
+	run, err := target(ctx, task.Input)
+	if err != nil {
+		return finish(err)
+	}
+	if result.Output, err = plain(run.Output); err != nil {
+		return finish(err)
+	}
+	result.Failures = GradeAssertions(result.Output, task.Expect)
+	unknown := false
+	// 代码 grader 已经判失败时不再花钱问判官
+	if len(result.Failures) == 0 &amp;&amp; opts.Judge != nil {
+		for _, mode := range task.Judge {
+			j, err := opts.Judge(ctx, mode, task, run)
+			if err != nil {
+				return finish(err)
+			}
+			if j.Verdict == Fail {
+				result.Failures = append(result.Failures, Failure{Mode: mode, Detail: j.Reason})
+			}
+			unknown = unknown || j.Verdict == Unknown
+		}
+	}
+	switch {
+	case len(result.Failures) &gt; 0:
+		result.Verdict = Fail
+	case unknown:
+		result.Verdict = Unknown
+	default:
+		result.Verdict = Pass
+	}
+	return finish(nil)
+}
+
+// RunEval 对每个任务跑 K 次试验，结果顺序与"任务 × 试验"的顺序一致。
+// 单次试验出错记为失败，不中断其他试验；只有 ctx 被取消（用户叫停）时返回 error。
+func RunEval(ctx context.Context, tasks []EvalTask, opts RunOptions) ([]TrialResult, error) {
+	type job struct {
+		task  EvalTask
+		trial int
+	}
+	var jobs []job
+	for _, t := range tasks {
+		for i := range opts.K {
+			jobs = append(jobs, job{t, i})
+		}
+	}
+	out := make([]TrialResult, len(jobs))
+	var mu sync.Mutex
+	done := 0
+	var g errgroup.Group
+	g.SetLimit(max(opts.Concurrency, 1)) // 并发闸门：最多这么多个试验同时执行
+	for i, j := range jobs {
+		g.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			out[i] = runTrial(ctx, j.task, j.trial, opts)
+			mu.Lock()
+			defer mu.Unlock()
+			done++
+			if opts.OnProgress != nil {
+				opts.OnProgress(done, len(jobs))
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err // 取消时进行中的试验会被记成失败，这批结果不能用
+	}
+	return out, nil
+}
+
+// LoadTasks 读取 JSONL 任务集：一行一个任务，任务 id 不许重复，也不许有拼错的字段名。
+func LoadTasks(path string) ([]EvalTask, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var tasks []EvalTask
+	ids := map[string]bool{}
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(nil, len(data)+1)
+	for n := 1; sc.Scan(); n++ {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.DisallowUnknownFields()
+		var t EvalTask
+		if err := dec.Decode(&amp;t); err != nil {
+			return nil, fmt.Errorf("%s 第 %d 行不是合法的任务：%w", path, n, err)
+		}
+		if ids[t.ID] {
+			return nil, fmt.Errorf("任务 id 重复：%s", t.ID)
+		}
+		ids[t.ID] = true
+		tasks = append(tasks, t)
+	}
+	return tasks, sc.Err()
+}
+</code></pre>
 
 <h3>6.6 指标：pass@k 与 pass^k</h3>
 <p>同样跑 n 次、通过 c 次，两个指标回答的是不同的问题：</p>
@@ -524,6 +1192,133 @@ export function failureCounts(results: TrialResult[]): Array&lt;[string, number]
   return [...counts.entries()].sort((a, b) =&gt; b[1] - a[1]);
 }
 </code></pre>
+<pre data-title="evals/metrics.go"><code class="lang-go">
+package evals
+
+import (
+	"fmt"
+	"slices"
+)
+
+// comb 是组合数 C(n, k)，用连乘避免阶乘溢出。
+func comb(n, k int) float64 {
+	if k &lt; 0 || k &gt; n {
+		return 0
+	}
+	r := 1.0
+	for i := 1; i &lt;= k; i++ {
+		r = r * float64(n-k+i) / float64(i)
+	}
+	return r
+}
+
+// PassAtK 是 n 次试验里 c 次通过时，"k 次里至少一次通过"的无偏估计。k &gt; n 是调用方的错误，直接 panic。
+func PassAtK(n, c, k int) float64 {
+	if k &gt; n {
+		panic(fmt.Sprintf("k=%d 不能大于试验次数 n=%d", k, n))
+	}
+	return 1 - comb(n-c, k)/comb(n, k)
+}
+
+// PassHatK 是"k 次全部通过"的估计：面向用户的 agent 更该看这个，用户每次都要它成功。
+func PassHatK(n, c, k int) float64 {
+	if k &gt; n {
+		panic(fmt.Sprintf("k=%d 不能大于试验次数 n=%d", k, n))
+	}
+	return comb(c, k) / comb(n, k)
+}
+
+type TaskStat struct {
+	TaskID  string
+	N       int
+	Passed  int
+	Unknown int
+	Rate    float64
+}
+
+// TaskStats 按任务汇总，顺序是任务第一次出现的顺序。
+func TaskStats(results []TrialResult) []TaskStat {
+	var stats []TaskStat
+	index := map[string]int{}
+	for _, r := range results {
+		i, ok := index[r.TaskID]
+		if !ok {
+			i = len(stats)
+			index[r.TaskID] = i
+			stats = append(stats, TaskStat{TaskID: r.TaskID})
+		}
+		s := &amp;stats[i]
+		s.N++
+		switch r.Verdict {
+		case Pass:
+			s.Passed++
+		case Unknown:
+			s.Unknown++
+		}
+	}
+	for i := range stats {
+		stats[i].Rate = float64(stats[i].Passed) / float64(stats[i].N)
+	}
+	return stats
+}
+
+type Summary struct {
+	Tasks         int
+	PassAt1       float64
+	PassAtK       float64
+	PassHatK      float64
+	UnknownTrials int
+}
+
+func Summarize(results []TrialResult, k int) Summary {
+	stats := TaskStats(results)
+	mean := func(f func(s TaskStat) float64) float64 {
+		if len(stats) == 0 {
+			return 0
+		}
+		sum := 0.0
+		for _, s := range stats {
+			sum += f(s)
+		}
+		return sum / float64(len(stats))
+	}
+	unknown := 0
+	for _, s := range stats {
+		unknown += s.Unknown
+	}
+	return Summary{
+		Tasks:         len(stats),
+		PassAt1:       mean(func(s TaskStat) float64 { return s.Rate }),
+		PassAtK:       mean(func(s TaskStat) float64 { return PassAtK(s.N, s.Passed, min(k, s.N)) }),
+		PassHatK:      mean(func(s TaskStat) float64 { return PassHatK(s.N, s.Passed, min(k, s.N)) }),
+		UnknownTrials: unknown,
+	}
+}
+
+type ModeCount struct {
+	Mode  string
+	Count int
+}
+
+// FailureCounts 按失败模式计数，次数多的在前；次数相同时保持首次出现的顺序。
+func FailureCounts(results []TrialResult) []ModeCount {
+	var counts []ModeCount
+	index := map[string]int{}
+	for _, r := range results {
+		for _, f := range r.Failures {
+			i, ok := index[f.Mode]
+			if !ok {
+				i = len(counts)
+				index[f.Mode] = i
+				counts = append(counts, ModeCount{Mode: f.Mode})
+			}
+			counts[i].Count++
+		}
+	}
+	slices.SortStableFunc(counts, func(a, b ModeCount) int { return b.Count - a.Count })
+	return counts
+}
+</code></pre>
 
 <h3>6.7 报告与基线对比</h3>
 <pre data-title="evals/report.ts"><code class="lang-ts">
@@ -580,6 +1375,91 @@ export function renderReport(results: TrialResult[], k: number, baseline: TrialR
     for (const r of failed.slice(0, 30)) lines.push(`- ${r.taskId}#${r.trial} [${r.verdict}] ${r.failures.map((f) =&gt; f.detail).join('；')}`);
   }
   return `${lines.join('\n')}\n`;
+}
+</code></pre>
+<pre data-title="evals/report.go"><code class="lang-go">
+package evals
+
+import (
+	"fmt"
+	"strings"
+)
+
+type Diff struct {
+	Regressions []string
+	Fixes       []string
+}
+
+// DiffBaseline 与基线逐任务比较：以前每次都过、现在有失败 = 回归；以前有失败、现在每次都过 = 修复。
+func DiffBaseline(current, baseline []TrialResult) Diff {
+	before := map[string]float64{}
+	for _, s := range TaskStats(baseline) {
+		before[s.TaskID] = s.Rate
+	}
+	d := Diff{Regressions: []string{}, Fixes: []string{}}
+	for _, s := range TaskStats(current) {
+		b, ok := before[s.TaskID]
+		if !ok {
+			continue
+		}
+		if b == 1 &amp;&amp; s.Rate &lt; 1 {
+			d.Regressions = append(d.Regressions, s.TaskID)
+		}
+		if b &lt; 1 &amp;&amp; s.Rate == 1 {
+			d.Fixes = append(d.Fixes, s.TaskID)
+		}
+	}
+	return d
+}
+
+func pct(x float64) string { return fmt.Sprintf("%.1f%%", x*100) }
+
+// RenderReport 生成 Markdown 报告；baseline 为 nil 时不做基线对比。
+func RenderReport(results []TrialResult, k int, baseline []TrialResult) string {
+	s := Summarize(results, k)
+	lines := []string{
+		"# 评测报告",
+		"",
+		fmt.Sprintf("| 任务数 | pass@1 | pass@%d | pass^%d | 判官无法判断的试验 |", k, k),
+		"|---|---|---|---|---|",
+		fmt.Sprintf("| %d | %s | %s | %s | %d |", s.Tasks, pct(s.PassAt1), pct(s.PassAtK), pct(s.PassHatK), s.UnknownTrials),
+		"",
+		"## 失败模式",
+		"",
+	}
+	for _, c := range FailureCounts(results) {
+		lines = append(lines, fmt.Sprintf("- %s：%d 次", c.Mode, c.Count))
+	}
+	if baseline != nil {
+		b := Summarize(baseline, k)
+		d := DiffBaseline(results, baseline)
+		lines = append(lines,
+			"",
+			"## 与基线对比",
+			"",
+			fmt.Sprintf("pass@1 %s → %s，pass^%d %s → %s", pct(b.PassAt1), pct(s.PassAt1), k, pct(b.PassHatK), pct(s.PassHatK)),
+			"",
+			"回归（以前全过、现在有失败）："+joinOr(d.Regressions, "无"),
+			"修复（以前有失败、现在全过）："+joinOr(d.Fixes, "无"),
+		)
+	}
+	var failed []TrialResult
+	for _, r := range results {
+		if r.Verdict != Pass {
+			failed = append(failed, r)
+		}
+	}
+	if len(failed) &gt; 0 {
+		lines = append(lines, "", "## 失败明细（先读这些 transcript，再改提示词）", "")
+		for _, r := range failed[:min(len(failed), 30)] {
+			details := make([]string, len(r.Failures))
+			for i, f := range r.Failures {
+				details[i] = f.Detail
+			}
+			lines = append(lines, fmt.Sprintf("- %s#%d [%s] %s", r.TaskID, r.Trial, r.Verdict, strings.Join(details, "；")))
+		}
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
 </code></pre>
 
@@ -649,6 +1529,133 @@ if (a['min-pass']) {
     console.error(`未达标：pass@1=${s.passAt1.toFixed(3)}，要求 ≥ ${a['min-pass']}；全部失败的任务：${dead.join('、') || '无'}`);
     process.exit(1);
   }
+}
+</code></pre>
+<pre data-title="cmd/evals/main.go"><code class="lang-go">
+// 用法：go run ./cmd/evals --suite regression --k 3 --concurrency 4 [--no-judge] [--min-pass 0.98] [--baseline evals/baseline.json] [--save-baseline]
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"agentlab/evals"
+	"agentlab/model/openai"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if err := run(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "✗", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context) error {
+	suite := flag.String("suite", "regression", "跑哪个任务集：regression 或 capability")
+	k := flag.Int("k", 3, "每个任务跑几次")
+	concurrency := flag.Int("concurrency", 4, "同时在跑的试验上限")
+	noJudge := flag.Bool("no-judge", false, "只跑代码 grader，不请判官")
+	minPass := flag.Float64("min-pass", 0, "CI 闸门：pass@1 的下限，0 表示不设闸门")
+	baselinePath := flag.String("baseline", "evals/baseline.json", "基线文件")
+	saveBaseline := flag.Bool("save-baseline", false, "把这次结果存为新基线")
+	flag.Parse()
+
+	all, err := evals.LoadTasks("evals/tasks.jsonl")
+	if err != nil {
+		return err
+	}
+	var tasks []evals.EvalTask
+	for _, t := range all {
+		if string(t.Suite) == *suite {
+			tasks = append(tasks, t)
+		}
+	}
+	if len(tasks) == 0 {
+		return fmt.Errorf("没有 suite=%s 的任务", *suite)
+	}
+
+	m, err := openai.FromEnv()
+	if err != nil {
+		return err
+	}
+	opts := evals.RunOptions{
+		K:           *k,
+		Concurrency: *concurrency,
+		Targets:     map[evals.TargetName]evals.Target{evals.TargetTriage: evals.TriageTarget(m), evals.TargetAgent: evals.AgentTarget(m)},
+		OnProgress:  func(done, total int) { fmt.Fprintf(os.Stderr, "\r%d/%d", done, total) },
+	}
+	if !*noJudge {
+		opts.Judge = evals.NewJudge(m)
+	}
+	results, err := evals.RunEval(ctx, tasks, opts)
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		return err
+	}
+
+	var baseline []evals.TrialResult
+	if raw, err := os.ReadFile(*baselinePath); err == nil {
+		if err := json.Unmarshal(raw, &amp;baseline); err != nil {
+			return fmt.Errorf("基线 %s 不是合法的结果文件：%w", *baselinePath, err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	report := evals.RenderReport(results, *k, baseline)
+	stamp := strings.ReplaceAll(time.Now().UTC().Format("2006-01-02T15-04-05.000Z"), ".", "-")
+	if err := os.MkdirAll("evals/results", 0o755); err != nil {
+		return err
+	}
+	if err := writeJSON(filepath.Join("evals/results", stamp+".json"), results); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join("evals/results", stamp+".md"), []byte(report), 0o644); err != nil {
+		return err
+	}
+	fmt.Print(report)
+	if *saveBaseline {
+		if err := writeJSON(*baselinePath, results); err != nil {
+			return err
+		}
+	}
+
+	// CI 闸门：整体通过率达标，且没有一次都没过的任务。
+	if *minPass &gt; 0 {
+		s := evals.Summarize(results, *k)
+		var dead []string
+		for _, t := range evals.TaskStats(results) {
+			if t.Passed == 0 {
+				dead = append(dead, t.TaskID)
+			}
+		}
+		if s.PassAt1 &lt; *minPass || len(dead) &gt; 0 {
+			deadList := strings.Join(dead, "、")
+			if deadList == "" {
+				deadList = "无"
+			}
+			return fmt.Errorf("未达标：pass@1=%.3f，要求 ≥ %g；全部失败的任务：%s", s.PassAt1, *minPass, deadList)
+		}
+	}
+	return nil
+}
+
+func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o644)
 }
 </code></pre>
 <pre data-title=".github/workflows/evals.yml"><code class="lang-yaml">
@@ -721,6 +1728,107 @@ if (import.meta.main) {
   if (r.confusion.fp &gt; 0) console.log('注意：有真失败被判官放过（fp），先读这些样本，补充失败模式的定义与例子。');
 }
 </code></pre>
+<pre data-title="evals/align.go"><code class="lang-go">
+package evals
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"strings"
+)
+
+// 判官对齐：拿人工标注检验 LLM 判官靠不靠谱。命令行入口是 cmd/evals-align。
+// 两个文件每行 {"key": "任务id#试验#失败模式", "verdict": "pass" | "fail" | "unknown"}，前者是人标的，后者是判官给的。
+type Row struct {
+	Key     string  `json:"key"`
+	Verdict Verdict `json:"verdict"`
+}
+
+type Confusion struct {
+	TP int `json:"tp"` // 人判通过，判官也判通过
+	FN int `json:"fn"` // 人判通过，判官判失败
+	TN int `json:"tn"` // 人判失败，判官也判失败
+	FP int `json:"fp"` // 人判失败，判官判通过（最危险：放过了真问题）
+}
+
+type Alignment struct {
+	TPR       float64 // 真通过里被判通过的比例；没有样本时为 NaN
+	TNR       float64 // 真失败里被判失败的比例；没有样本时为 NaN
+	Confusion Confusion
+	Unknown   int
+	Missing   int
+}
+
+func Align(human, judge []Row) Alignment {
+	j := make(map[string]Verdict, len(judge))
+	for _, r := range judge {
+		j[r.Key] = r.Verdict
+	}
+	var a Alignment
+	c := &amp;a.Confusion
+	for _, h := range human {
+		if h.Verdict == Unknown {
+			continue
+		}
+		v, ok := j[h.Key]
+		switch {
+		case !ok:
+			a.Missing++
+		case v == Unknown:
+			a.Unknown++
+		case h.Verdict == Pass &amp;&amp; v == Pass:
+			c.TP++
+		case h.Verdict == Pass:
+			c.FN++
+		case v == Fail:
+			c.TN++
+		default:
+			c.FP++
+		}
+	}
+	a.TPR, a.TNR = ratio(c.TP, c.TP+c.FN), ratio(c.TN, c.TN+c.FP)
+	return a
+}
+
+func ratio(a, b int) float64 {
+	if b == 0 {
+		return math.NaN()
+	}
+	return float64(a) / float64(b)
+}
+
+// String 是命令行打印的结论。
+func (a Alignment) String() string {
+	confusion, _ := json.Marshal(a.Confusion)
+	s := fmt.Sprintf("TPR（真通过被判通过）%.1f%%  TNR（真失败被判失败）%.1f%%\n混淆：%s  判官无法判断 %d  缺少判官结果 %d",
+		a.TPR*100, a.TNR*100, confusion, a.Unknown, a.Missing)
+	if a.Confusion.FP &gt; 0 {
+		s += "\n注意：有真失败被判官放过（fp），先读这些样本，补充失败模式的定义与例子。"
+	}
+	return s
+}
+
+func ReadRows(path string) ([]Row, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var rows []Row
+	for i, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var r Row
+		if err := json.Unmarshal([]byte(line), &amp;r); err != nil {
+			return nil, fmt.Errorf("%s 第 %d 行：%w", path, i+1, err)
+		}
+		rows = append(rows, r)
+	}
+	return rows, nil
+}
+</code></pre>
 
 <h3>6.10 从 trace 一键生成候选任务</h3>
 <p>评测集要持续生长：每周把新的失败样本收进来。候选任务只填输入和来源，期望值必须由人补——期望值从需求推导，不从模型当时的输出里抄。</p>
@@ -780,6 +1888,120 @@ if (import.meta.main) {
     ? new Set((await tasksFile.text()).split('\n').filter((l) =&gt; l.trim()).map((l) =&gt; inputFingerprint((JSON.parse(l) as EvalTask).input)))
     : new Set&lt;string&gt;();
   for (const c of pickCandidates(lines, existing)) console.log(JSON.stringify(c));
+}
+</code></pre>
+<pre data-title="evals/from_traces.go"><code class="lang-go">
+package evals
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"strings"
+)
+
+// 从线上 trace 挑出值得变成评测任务的样本：出错的、被用户拒绝或改写的。命令行入口是 cmd/evals-from-traces。
+// trace 每行 {id, ts, target, input, output, error, feedback}，feedback 取 "approved" | "edited" | "rejected" | null。
+type TraceLine struct {
+	ID       string          `json:"id"`
+	TS       string          `json:"ts"`
+	Target   TargetName      `json:"target"`
+	Input    json.RawMessage `json:"input"`
+	Output   json.RawMessage `json:"output"`
+	Error    *string         `json:"error"`
+	Feedback *string         `json:"feedback"`
+}
+
+// InputFingerprint 给输入算指纹。先压掉空白，同一个输入换了缩进也认得出来。
+func InputFingerprint(input json.RawMessage) string {
+	var buf bytes.Buffer
+	if json.Compact(&amp;buf, input) != nil {
+		buf.Reset()
+		buf.Write(input)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func PickCandidates(lines []TraceLine, existing map[string]bool) []EvalTask {
+	seen := make(map[string]bool, len(existing))
+	for fp := range existing {
+		seen[fp] = true
+	}
+	out := []EvalTask{}
+	for _, t := range lines {
+		feedback := ""
+		if t.Feedback != nil {
+			feedback = *t.Feedback
+		}
+		interesting := t.Error != nil || feedback == "edited" || feedback == "rejected"
+		if !interesting {
+			continue
+		}
+		fp := InputFingerprint(t.Input)
+		if seen[fp] {
+			continue // 同样的输入只收一次
+		}
+		seen[fp] = true
+		tag := "feedback:" + feedback
+		if t.Error != nil {
+			tag = "error"
+		}
+		out = append(out, EvalTask{
+			ID:        fmt.Sprintf("%s-%s", t.Target, fp),
+			Suite:     SuiteCapability, // 先进能力集，修好并稳定通过后再"毕业"进回归集
+			Target:    t.Target,
+			Input:     t.Input,
+			Expect:    []Assertion{}, // 由人补上：期望的字段与判官要查的失败模式
+			Judge:     []string{},
+			Reference: nil,
+			Tags:      []string{tag},
+			Source:    "trace:" + t.ID,
+		})
+	}
+	return out
+}
+
+func ReadTraces(paths []string) ([]TraceLine, error) {
+	var lines []TraceLine
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		for i, l := range strings.Split(string(data), "\n") {
+			if strings.TrimSpace(l) == "" {
+				continue
+			}
+			var t TraceLine
+			if err := json.Unmarshal([]byte(l), &amp;t); err != nil {
+				return nil, fmt.Errorf("%s 第 %d 行：%w", p, i+1, err)
+			}
+			lines = append(lines, t)
+		}
+	}
+	return lines, nil
+}
+
+// ExistingFingerprints 返回任务集里已有输入的指纹；任务集还不存在时返回空集合。
+func ExistingFingerprints(tasksPath string) (map[string]bool, error) {
+	tasks, err := LoadTasks(tasksPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]bool{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		out[InputFingerprint(t.Input)] = true
+	}
+	return out, nil
 }
 </code></pre>
 
@@ -948,6 +2170,280 @@ describe('评测对象接上真实管线', () =&gt; {
     expect([t!.verdict, a!.verdict]).toEqual(['pass', 'pass']);
   });
 });
+</code></pre>
+<pre data-title="evals/evals_test.go"><code class="lang-go">
+package evals_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"reflect"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"agentlab/evals"
+	"agentlab/model"
+)
+
+var ctx = context.Background()
+
+func task(id string, edit func(t *evals.EvalTask)) evals.EvalTask {
+	t := evals.EvalTask{ID: id, Suite: evals.SuiteRegression, Target: evals.TargetTriage, Input: json.RawMessage(`{"n":"` + id + `"}`), Source: "manual"}
+	if edit != nil {
+		edit(&amp;t)
+	}
+	return t
+}
+
+func assertions(t *testing.T, raw string) []evals.Assertion {
+	t.Helper()
+	var as []evals.Assertion
+	if err := json.Unmarshal([]byte(raw), &amp;as); err != nil {
+		t.Fatal(err)
+	}
+	return as
+}
+
+func both(target evals.Target) map[evals.TargetName]evals.Target {
+	return map[evals.TargetName]evals.Target{evals.TargetTriage: target, evals.TargetAgent: target}
+}
+
+func runEval(t *testing.T, tasks []evals.EvalTask, opts evals.RunOptions) []evals.TrialResult {
+	t.Helper()
+	results, err := evals.RunEval(ctx, tasks, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return results
+}
+
+func near(a, b float64) bool { return math.Abs(a-b) &lt; 1e-6 }
+
+// ---- 代码 grader ----
+
+// 拦：输出缺字段时被当作通过
+func TestMissingPathFails(t *testing.T) {
+	if got := evals.GradeAssertions(map[string]any{}, assertions(t, `[{"path":"category","equals":"bug"}]`)); len(got) != 1 {
+		t.Fatalf("equals 应失败，得到 %v", got)
+	}
+	if got := evals.GradeAssertions(map[string]any{}, assertions(t, `[{"path":"reply","excludes":"保证"}]`)); len(got) != 1 {
+		t.Fatalf("excludes 应失败，得到 %v", got)
+	}
+}
+
+// 拦：嵌套路径、数组下标取值写错
+func TestNestedPathAndIndex(t *testing.T) {
+	out := map[string]any{"todos": []any{map[string]any{"title": "交周报", "done": true}}}
+	got := evals.GradeAssertions(out, assertions(t, `[{"path":"todos.0.done","equals":true},{"path":"todos.0.title","includes":"周报"},{"path":"todos.length","equals":1}]`))
+	if len(got) != 0 {
+		t.Fatalf("应全部通过，得到 %v", got)
+	}
+}
+
+// ---- 指标 ----
+
+// 拦：把 pass@k 与 pass^k 算反，或忘了 k 越大 pass^k 越低
+func TestPassAtKRisesPassHatKFalls(t *testing.T) {
+	cases := []struct{ got, want float64 }{
+		{evals.PassAtK(4, 3, 1), 0.75},
+		{evals.PassHatK(4, 3, 1), 0.75},
+		{evals.PassAtK(4, 3, 2), 1},
+		{evals.PassHatK(4, 3, 2), 0.5},
+		{evals.PassHatK(5, 5, 5), 1},
+		{evals.PassHatK(5, 0, 1), 0},
+	}
+	for i, c := range cases {
+		if !near(c.got, c.want) {
+			t.Errorf("第 %d 组：得到 %v，应为 %v", i+1, c.got, c.want)
+		}
+	}
+}
+
+// 拦：大 n 时组合数溢出成 NaN
+func TestLargeNIsStable(t *testing.T) {
+	want := (150.0 * 149 * 148) / (200.0 * 199 * 198)
+	if got := evals.PassHatK(200, 150, 3); !near(got, want) {
+		t.Fatalf("得到 %v，应为 %v", got, want)
+	}
+}
+
+// ---- runner ----
+
+// 拦：试验之间共享状态，上一次的副作用污染下一次
+func TestEachTrialGetsCleanEnv(t *testing.T) {
+	target := func(ctx context.Context, _ json.RawMessage) (evals.TargetRun, error) {
+		env := evals.NewTodoEnv([]string{"交周报"})
+		if _, err := env.Tools[1].Call(ctx, json.RawMessage(`{"title":"订会议室"}`)); err != nil {
+			return evals.TargetRun{}, err
+		}
+		return evals.TargetRun{Output: map[string]any{"todos": env.State()}}, nil
+	}
+	tk := task("t1", func(t2 *evals.EvalTask) {
+		t2.Expect = assertions(t, `[{"path":"todos.1.title","equals":"订会议室"},{"path":"todos.length","equals":2}]`)
+	})
+	for _, r := range runEval(t, []evals.EvalTask{tk}, evals.RunOptions{K: 3, Concurrency: 3, Targets: both(target)}) {
+		if r.Verdict != evals.Pass {
+			t.Fatalf("第 %d 次试验：%s %v", r.Trial, r.Verdict, r.Failures)
+		}
+	}
+}
+
+// 拦：并发上限失效，把模型的速率限制打爆
+func TestConcurrencyLimit(t *testing.T) {
+	var running, peak atomic.Int32
+	target := func(context.Context, json.RawMessage) (evals.TargetRun, error) {
+		n := running.Add(1)
+		for p := peak.Load(); n &gt; p &amp;&amp; !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		time.Sleep(5 * time.Millisecond)
+		running.Add(-1)
+		return evals.TargetRun{Output: map[string]any{}}, nil
+	}
+	runEval(t, []evals.EvalTask{task("a", nil), task("b", nil), task("c", nil)}, evals.RunOptions{K: 4, Concurrency: 2, Targets: both(target)})
+	if got := peak.Load(); got != 2 {
+		t.Fatalf("同时运行的峰值是 %d，应为 2", got)
+	}
+}
+
+// 拦：target 出错时整个评测中断，或错误被当作通过
+func TestTargetErrorIsFailure(t *testing.T) {
+	i := 0
+	flaky := func(context.Context, json.RawMessage) (evals.TargetRun, error) {
+		i++
+		if i%2 == 1 {
+			return evals.TargetRun{}, errors.New("模型超时")
+		}
+		return evals.TargetRun{Output: map[string]any{}}, nil
+	}
+	results := runEval(t, []evals.EvalTask{task("x", nil)}, evals.RunOptions{K: 4, Concurrency: 1, Targets: both(flaky)})
+	failed := 0
+	for _, r := range results {
+		if r.Verdict == evals.Fail {
+			failed++
+		}
+	}
+	if failed != 2 {
+		t.Fatalf("失败 %d 次，应为 2", failed)
+	}
+	if got := evals.Summarize(results, 2).PassHatK; !near(got, 1.0/6) {
+		t.Fatalf("pass^2 = %v，应为 1/6", got)
+	}
+}
+
+// 拦：判官说 unknown 时被当成通过
+func TestJudgeUnknownIsUnknown(t *testing.T) {
+	target := func(context.Context, json.RawMessage) (evals.TargetRun, error) {
+		return evals.TargetRun{Output: map[string]any{"reply": "好的"}}, nil
+	}
+	judge := func(context.Context, string, evals.EvalTask, evals.TargetRun) (evals.JudgeResult, error) {
+		return evals.JudgeResult{Verdict: evals.Unknown, Reason: "缺上下文"}, nil
+	}
+	tk := task("u", func(t *evals.EvalTask) { t.Judge = []string{"ignores_main_question"} })
+	results := runEval(t, []evals.EvalTask{tk}, evals.RunOptions{K: 1, Concurrency: 1, Targets: both(target), Judge: judge})
+	if results[0].Verdict != evals.Unknown {
+		t.Fatalf("得到 %s", results[0].Verdict)
+	}
+}
+
+// ---- 基线对比与判官对齐 ----
+
+func trial(taskID string, pass bool) evals.TrialResult {
+	v := evals.Fail
+	if pass {
+		v = evals.Pass
+	}
+	return evals.TrialResult{TaskID: taskID, Verdict: v}
+}
+
+// 拦：回归被平均数掩盖（一个任务坏了、另一个变好，总分不变）
+func TestDiffBaselinePerTask(t *testing.T) {
+	d := evals.DiffBaseline(
+		[]evals.TrialResult{trial("a", false), trial("b", true)},
+		[]evals.TrialResult{trial("a", true), trial("b", false)},
+	)
+	if want := (evals.Diff{Regressions: []string{"a"}, Fixes: []string{"b"}}); !reflect.DeepEqual(d, want) {
+		t.Fatalf("得到 %+v", d)
+	}
+}
+
+// 拦：TPR/TNR 的分母用错
+func TestAlignment(t *testing.T) {
+	rows := func(vs ...evals.Verdict) []evals.Row {
+		out := make([]evals.Row, len(vs))
+		for i, v := range vs {
+			out[i] = evals.Row{Key: string(rune('1' + i)), Verdict: v}
+		}
+		return out
+	}
+	a := evals.Align(rows(evals.Pass, evals.Pass, evals.Fail, evals.Fail), rows(evals.Pass, evals.Fail, evals.Fail, evals.Pass))
+	if a.TPR != 0.5 || a.TNR != 0.5 {
+		t.Fatalf("TPR=%v TNR=%v，应都是 0.5", a.TPR, a.TNR)
+	}
+	if a.Confusion.FP != 1 {
+		t.Fatalf("fp = %d，应为 1", a.Confusion.FP)
+	}
+}
+
+// 拦：同一个输入反复进候选集；正常通过的样本也被收进来
+func TestPickCandidates(t *testing.T) {
+	str := func(s string) *string { return &amp;s }
+	line := func(id, input string, err, feedback *string) evals.TraceLine {
+		return evals.TraceLine{ID: id, Target: evals.TargetTriage, Input: json.RawMessage(input), Error: err, Feedback: feedback}
+	}
+	picked := evals.PickCandidates([]evals.TraceLine{
+		line("1", `{"a":1}`, nil, str("approved")),
+		line("2", `{"a":2}`, str("超时"), nil),
+		line("3", `{ "a": 2 }`, nil, str("rejected")),
+		line("4", `{"a":3}`, nil, str("edited")),
+	}, map[string]bool{})
+	var sources []string
+	for _, p := range picked {
+		sources = append(sources, p.Source)
+	}
+	if want := []string{"trace:2", "trace:4"}; !reflect.DeepEqual(sources, want) {
+		t.Fatalf("得到 %v", sources)
+	}
+}
+
+// ---- 评测对象接上真实管线 ----
+
+// 拦：评测对象和 P1/P2 的接口没接对（字段名、路由、工具参数），导致整套评测在真实模型上一跑就全错
+func TestTargetsWireIntoRealPipelines(t *testing.T) {
+	tasks, err := evals.LoadTasks("tasks.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]evals.EvalTask{}
+	for _, tk := range tasks {
+		byID[tk.ID] = tk
+	}
+	triageModel := model.NewFake(model.Reply(model.GenerateResult{ToolCalls: []model.ToolCall{
+		model.Call("", "emit_result", map[string]any{
+			"summary":      "希望月报导出支持按部门筛选",
+			"category":     "request",
+			"urgency":      "normal",
+			"needs_reply":  true,
+			"todos":        []any{},
+			"missing_info": []any{},
+			"reply_draft":  "收到，我先确认可行性，周五前答复你。",
+			"confidence":   0.8,
+		}),
+	}}))
+	agentModel := model.NewFake(
+		model.Reply(model.GenerateResult{ToolCalls: []model.ToolCall{model.Call("", "add_todo", map[string]any{"title": "交周报"})}}),
+		model.Reply(model.GenerateResult{Content: "清单里已存在「交周报」，没有重复添加。"}),
+	)
+	targets := map[evals.TargetName]evals.Target{evals.TargetTriage: evals.TriageTarget(triageModel), evals.TargetAgent: evals.AgentTarget(agentModel)}
+	results := runEval(t, []evals.EvalTask{byID["triage-export-filter"], byID["agent-add-dup"]}, evals.RunOptions{K: 1, Concurrency: 1, Targets: targets})
+	for _, r := range results {
+		if r.Verdict != evals.Pass {
+			t.Errorf("%s：%s %v", r.TaskID, r.Verdict, r.Failures)
+		}
+	}
+}
 </code></pre>
 
 <div class="quiz" data-answer="2">

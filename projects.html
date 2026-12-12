@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>跟练项目总览 · AI Agent 工程</title>
-<meta name="description" content="一个持续生长的 TypeScript 仓库 agent-lab：从 100 行的最小 agent 一路长成带审批、记忆、MCP、评测和编码驾驭器的系统。环境准备、离线测试思路与作品集建议。">
+<meta name="description" content="一个持续生长的仓库 agent-lab（TypeScript 与 Go 双版本）：从 100 行的最小 agent 一路长成带审批、记忆、MCP、评测和编码驾驭器的系统。环境准备、离线测试思路与作品集建议。">
 <link rel="stylesheet" href="assets/css/course.css">
 <script src="assets/js/manifest.js"></script>
 <script defer src="assets/js/course.js"></script>
@@ -55,8 +55,8 @@
 <figcaption>蓝色是"基础能力"，红色是"可控与可靠"，紫色是"记忆"，橙色是"协作与规模"，绿色是"度量"，黄色是毕业项目。</figcaption>
 </figure>
 
-<div class="callout tip"><b>完整参考实现在仓库的 <code>agent-lab/</code> 目录</b>
-<p>P1–P7 的全部代码都已在一个统一的 <code>agent-lab</code> 项目里实现并跑通：<code>bun test</code> 全部通过、<code>tsc</code> 严格模式无错，各项目页里的代码就是从它直接生成的。建议先按页面自己写，卡住了再对照；运行方式见 <a href="agent-lab/README.md">agent-lab/README.md</a>。</p></div>
+<div class="callout tip"><b>完整参考实现：TypeScript 版 <code>agent-lab/</code>，Go 版 <code>agent-lab-go/</code></b>
+<p>P1–P7 的全部代码都已在一个统一的 <code>agent-lab</code> 项目里实现并跑通：<code>bun test</code> 全部通过、<code>tsc</code> 严格模式无错。Go 版 <code>agent-lab-go</code> 功能对等，<code>go vet</code> 无误、<code>go test ./...</code> 全部通过，测试与 TS 版一一对应。各项目页里的代码就是从这两个目录直接生成的，代码块上方可以切换 TypeScript / Go（选择会记住）。建议先按页面自己写，卡住了再对照；运行方式见 <a href="agent-lab/README.md">agent-lab/README.md</a> 与 <a href="agent-lab-go/README.md">agent-lab-go/README.md</a>。</p></div>
 
 <h2>2 · 七个项目一览</h2>
 <div class="cards">

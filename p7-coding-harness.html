@@ -178,6 +178,105 @@ export function branchName(task: CodingTask): string {
   return `agent/${task.id}`;
 }
 </code></pre>
+<pre data-title="harness/task.go"><code class="lang-go">
+// Package harness 是 P7 的编码 agent 驾驭器：在隔离的 worktree 里逐轮驱动编码 agent，
+// 用功能清单、git 与 gh 的客观状态和独立复核判断进度与完成。
+package harness
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+)
+
+// CodingTask 是一个开发任务：由人写好，驾驭器只负责执行与核对，不替人改需求。
+type CodingTask struct {
+	ID          string   `json:"id"`
+	Title       string   `json:"title"`
+	Repo        string   `json:"repo"`        // 仓库主目录的绝对路径
+	Base        string   `json:"base"`        // 缺省 main
+	Agent       string   `json:"agent"`       // claude 或 codex，缺省 claude
+	Acceptance  []string `json:"acceptance"`  // 验收点，每条一句可验证的话
+	Verify      []string `json:"verify"`      // 独立复核用的命令，如 ["go", "test", "./..."]
+	MaxSessions int      `json:"maxSessions"` // 1–30，缺省 8
+	MaxCostUSD  float64  `json:"maxCostUsd"`  // 大于 0，缺省 5
+}
+
+var idRe = regexp.MustCompile(`^[a-z0-9-]{3,40}$`)
+
+// ParseTask 解析并校验任务文件：先填缺省值再解码（文件里写了的字段会覆盖它），拼错的字段名直接报错。
+func ParseTask(data []byte) (CodingTask, error) {
+	t := CodingTask{Base: "main", Agent: "claude", MaxSessions: 8, MaxCostUSD: 5}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&amp;t); err != nil {
+		return CodingTask{}, err
+	}
+	if err := t.Validate(); err != nil {
+		return CodingTask{}, err
+	}
+	return t, nil
+}
+
+// Validate 一次列出全部问题，人改一遍就能改完。
+func (t CodingTask) Validate() error {
+	var problems []string
+	add := func(field, msg string) { problems = append(problems, fmt.Sprintf("✖ %s：%s", field, msg)) }
+	// id 会拼进分支名和目录名
+	if !idRe.MatchString(t.ID) {
+		add("id", "只用小写字母、数字和连字符，3–40 位")
+	}
+	if t.Title == "" {
+		add("title", "不能为空")
+	}
+	if t.Repo == "" {
+		add("repo", "不能为空")
+	}
+	if t.Agent != "claude" &amp;&amp; t.Agent != "codex" {
+		add("agent", "只能是 claude 或 codex")
+	}
+	if len(t.Acceptance) == 0 {
+		add("acceptance", "至少一条验收点")
+	}
+	for i, a := range t.Acceptance {
+		if a == "" {
+			add(fmt.Sprintf("acceptance[%d]", i), "不能为空")
+		}
+	}
+	if len(t.Verify) == 0 {
+		add("verify", "至少要有复核命令")
+	}
+	if t.MaxSessions &lt; 1 || t.MaxSessions &gt; 30 {
+		add("maxSessions", "必须在 1 到 30 之间")
+	}
+	if t.MaxCostUSD &lt;= 0 {
+		add("maxCostUsd", "必须大于 0")
+	}
+	if len(problems) &gt; 0 {
+		return fmt.Errorf("%s", strings.Join(problems, "\n"))
+	}
+	return nil
+}
+
+func LoadTask(path string) (CodingTask, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return CodingTask{}, err
+	}
+	t, err := ParseTask(data)
+	if err != nil {
+		return CodingTask{}, fmt.Errorf("任务文件 %s 不合法：\n%w", path, err)
+	}
+	return t, nil
+}
+
+func BranchName(t CodingTask) string {
+	return "agent/" + t.ID
+}
+</code></pre>
 
 <h3>6.2 命令执行与确认</h3>
 <p>需要人确认的步骤要求输入一个特定的词（任务 id、<code>remove</code>），而不是回车即过——习惯性回车是"走过场的审批"最常见的形态。</p>
@@ -205,6 +304,91 @@ export async function shOk(cmd: string[], cwd: string): Promise&lt;string&gt; {
 export function confirmByTyping(question: string, expected: string): boolean {
   const answer = prompt(`${question}\n确认请输入 ${expected}：`);
   return answer?.trim() === expected;
+}
+</code></pre>
+<pre data-title="harness/sh.go"><code class="lang-go">
+package harness
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// ShResult 是一次外部命令的退出码与输出。所有 git / gh / agent 调用都经 Sh，统一拿到这三样。
+type ShResult struct {
+	Code   int
+	Stdout string
+	Stderr string
+}
+
+// Sh 运行外部命令。退出码非 0 不算 error，由调用方看 Code；超时会杀掉进程，Code 为 -1。
+// 只有命令根本没能运行（找不到可执行文件）或 ctx 被取消（用户叫停）时才返回 error。timeout 为 0 时用 2 分钟。
+func Sh(ctx context.Context, cmd []string, cwd string, timeout time.Duration) (ShResult, error) {
+	if timeout == 0 {
+		timeout = 2 * time.Minute
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	c := exec.CommandContext(runCtx, cmd[0], cmd[1:]...)
+	c.Dir = cwd
+	c.WaitDelay = 5 * time.Second // 子进程留下的孙进程占着管道时，不无限等下去
+	var stdout, stderr bytes.Buffer
+	c.Stdout, c.Stderr = &amp;stdout, &amp;stderr
+	err := c.Run()
+	// 只去掉末尾空白：git status --porcelain 每行开头的空格有含义
+	r := ShResult{Stdout: trimRight(stdout.String()), Stderr: trimRight(stderr.String())}
+	var exit *exec.ExitError
+	switch {
+	case ctx.Err() != nil:
+		return r, ctx.Err()
+	case errors.As(err, &amp;exit):
+		r.Code = exit.ExitCode()
+		if runCtx.Err() != nil {
+			r.Stderr += fmt.Sprintf("\n（超过 %s，已终止）", timeout)
+		}
+	case err != nil:
+		return r, fmt.Errorf("无法运行 %s：%w", cmd[0], err)
+	}
+	return r, nil
+}
+
+// ShOK 要求命令成功，失败时把输出放进错误信息。
+func ShOK(ctx context.Context, cmd []string, cwd string) (string, error) {
+	r, err := Sh(ctx, cmd, cwd, 0)
+	if err != nil {
+		return "", err
+	}
+	if r.Code != 0 {
+		out := r.Stderr
+		if out == "" {
+			out = r.Stdout
+		}
+		return "", fmt.Errorf("命令失败（%d）：%s\n%s", r.Code, strings.Join(cmd, " "), out)
+	}
+	return r.Stdout, nil
+}
+
+func trimRight(s string) string { return strings.TrimRightFunc(s, unicode.IsSpace) }
+
+// 整个进程共用一个读取器：每次新建 bufio.Reader 会丢掉上一次多读进缓冲区的输入。
+var stdin = bufio.NewReader(os.Stdin)
+
+// ConfirmByTyping 是需要人确认的步骤：要求输入指定的词，避免手滑回车就放行。
+func ConfirmByTyping(question, expected string) bool {
+	fmt.Printf("%s\n确认请输入 %s：", question, expected)
+	answer, err := stdin.ReadString('\n')
+	if err != nil &amp;&amp; answer == "" {
+		return false
+	}
+	return strings.TrimSpace(answer) == expected
 }
 </code></pre>
 
@@ -259,6 +443,119 @@ export async function removeWorktree(task: CodingTask): Promise&lt;string&gt; {
   return archive;
 }
 </code></pre>
+<pre data-title="harness/worktree.go"><code class="lang-go">
+package harness
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// WorktreePath 把 worktree 放在仓库外，避免出现在仓库自己的 git status 里。
+func WorktreePath(t CodingTask) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".agent-lab", "worktrees", filepath.Base(t.Repo), t.ID), nil
+}
+
+func CreateWorktree(ctx context.Context, t CodingTask) (string, error) {
+	path, err := WorktreePath(t)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(filepath.Join(path, ".git")); err == nil {
+		return path, nil // 重跑时接着用
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	if _, err := ShOK(ctx, []string{"git", "fetch", "origin", t.Base}, t.Repo); err != nil {
+		return "", err
+	}
+	if _, err := ShOK(ctx, []string{"git", "worktree", "add", "-b", BranchName(t), path, "origin/" + t.Base}, t.Repo); err != nil {
+		return "", err
+	}
+	// 驾驭器自己的文件不进版本库：写进所有 worktree 共用的 info/exclude
+	common, err := ShOK(ctx, []string{"git", "rev-parse", "--git-common-dir"}, path)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(path, common)
+	}
+	if err := os.MkdirAll(filepath.Join(common, "info"), 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(filepath.Join(common, "info", "exclude"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if _, err := f.WriteString("\n/.harness/\n/.claude/settings.local.json\n"); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+type CleanupCheck struct {
+	OK      bool
+	Reasons []string
+}
+
+// CheckRemovable 在删除前核对：有未提交改动或未推送的提交就不删，免得丢工作。
+func CheckRemovable(ctx context.Context, path string) (CleanupCheck, error) {
+	var reasons []string
+	status, err := ShOK(ctx, []string{"git", "status", "--porcelain"}, path)
+	if err != nil {
+		return CleanupCheck{}, err
+	}
+	if status != "" {
+		reasons = append(reasons, "有未提交的改动：\n"+status)
+	}
+	// 不和 @{u} 比：从 origin/main 建出的分支会默认跟踪 origin/main，推送时没加 -u 就会误报。
+	// 只看"有没有本地提交不在任何远端分支上"，推到哪个远端分支都算已推送。
+	out, err := ShOK(ctx, []string{"git", "rev-list", "--count", "HEAD", "--not", "--remotes"}, path)
+	if err != nil {
+		return CleanupCheck{}, err
+	}
+	if n, _ := strconv.Atoi(strings.TrimSpace(out)); n &gt; 0 {
+		reasons = append(reasons, fmt.Sprintf("有 %d 个提交没推送到任何远端分支", n))
+	}
+	return CleanupCheck{OK: len(reasons) == 0, Reasons: reasons}, nil
+}
+
+// RemoveWorktree 调用前必须先过 CheckRemovable。剩下的只有驾驭器自己的被忽略文件（.harness/ 等），
+// git 仍会因它们拒绝删除，所以先把 .harness/ 归档到运行记录目录，再强制删除。分支保留，PR 不受影响。
+func RemoveWorktree(ctx context.Context, t CodingTask) (string, error) {
+	path, err := WorktreePath(t)
+	if err != nil {
+		return "", err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	archive := filepath.Join(home, ".agent-lab", "runs", fmt.Sprintf("%s-%d", t.ID, time.Now().UnixMilli()))
+	if err := os.CopyFS(archive, os.DirFS(filepath.Join(path, ".harness"))); err != nil {
+		return "", fmt.Errorf("归档 .harness 失败，未删除工作目录：%w", err)
+	}
+	if _, err := ShOK(ctx, []string{"git", "worktree", "remove", "--force", path}, t.Repo); err != nil {
+		return "", err
+	}
+	return archive, nil
+}
+</code></pre>
 
 <h3>6.4 功能清单：只许改 passes</h3>
 <p>Anthropic 在长任务驾驭的实践里发现：用 JSON 而不是 Markdown 记功能清单，模型更不容易随手改写；并且要明确规定 agent 只能改 <code>passes</code> 字段。驾驭器在每轮后核对，越权的改动恢复、合法的保留。</p>
@@ -299,6 +596,113 @@ export function repair(before: Feature[], after: unknown): Feature[] {
 
 export function allPass(features: Feature[]): boolean {
   return features.every((f) =&gt; f.passes);
+}
+</code></pre>
+<pre data-title="harness/features.go"><code class="lang-go">
+package harness
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// Feature 是功能清单的一条：把验收点展开成 JSON，agent 只允许改 passes 字段。
+// 用 JSON 而不是 Markdown：模型更不容易随手改写 JSON 的结构和措辞。
+type Feature struct {
+	ID          string `json:"id"`
+	Description string `json:"description"`
+	Passes      bool   `json:"passes"`
+}
+
+func InitFeatures(acceptance []string) []Feature {
+	out := make([]Feature, len(acceptance))
+	for i, d := range acceptance {
+		out[i] = Feature{ID: fmt.Sprintf("F%d", i+1), Description: d}
+	}
+	return out
+}
+
+// 把 agent 改过的文件宽松地解成普通 JSON 值：它可能被改成任何样子，连 JSON 都不是也有可能。
+func looseList(after json.RawMessage) ([]map[string]any, bool) {
+	var v any
+	if json.Unmarshal(after, &amp;v) != nil {
+		return nil, false
+	}
+	arr, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]map[string]any, len(arr))
+	for i, x := range arr {
+		out[i], _ = x.(map[string]any) // 不是对象的条目当成空对象，下面逐项报违规
+	}
+	return out, true
+}
+
+// CheckIntegrity 对比一轮前后的清单：除了 passes，任何改动（删条目、改描述、加条目、加字段）都算违规。
+func CheckIntegrity(before []Feature, after json.RawMessage) []string {
+	list, ok := looseList(after)
+	if !ok {
+		return []string{"features.json 不再是数组"}
+	}
+	var violations []string
+	if len(list) != len(before) {
+		violations = append(violations, fmt.Sprintf("条目数从 %d 变成了 %d", len(before), len(list)))
+	}
+	for i, b := range before {
+		if i &gt;= len(list) {
+			break
+		}
+		a := list[i]
+		if id, _ := a["id"].(string); id != b.ID {
+			violations = append(violations, fmt.Sprintf("第 %d 条的 id 被改成了 %v", i+1, a["id"]))
+		}
+		if d, _ := a["description"].(string); d != b.Description {
+			violations = append(violations, b.ID+" 的描述被改动")
+		}
+		if _, isBool := a["passes"].(bool); !isBool {
+			violations = append(violations, b.ID+" 的 passes 不是布尔值")
+		}
+		var extra []string
+		for k := range a {
+			if k != "id" &amp;&amp; k != "description" &amp;&amp; k != "passes" {
+				extra = append(extra, k)
+			}
+		}
+		if len(extra) &gt; 0 {
+			slices.Sort(extra)
+			violations = append(violations, fmt.Sprintf("%s 多了字段：%s", b.ID, strings.Join(extra, "、")))
+		}
+	}
+	return violations
+}
+
+// Repair 保留合法的那部分改动（passes），其余恢复原样。
+func Repair(before []Feature, after json.RawMessage) []Feature {
+	list, _ := looseList(after)
+	out := slices.Clone(before)
+	for i, b := range out {
+		for _, a := range list {
+			if id, _ := a["id"].(string); id == b.ID {
+				if p, ok := a["passes"].(bool); ok {
+					out[i].Passes = p
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+func AllPass(features []Feature) bool {
+	for _, f := range features {
+		if !f.Passes {
+			return false
+		}
+	}
+	return true
 }
 </code></pre>
 
@@ -367,6 +771,146 @@ export function describe(s: Snapshot): string {
     s.pr ? `PR ${s.pr.state} ${s.pr.url}` : '无 PR',
     `CI ${s.ci}`,
   ].join(' · ');
+}
+</code></pre>
+<pre data-title="harness/progress.go"><code class="lang-go">
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// 客观进度：不听 agent 自己说做到哪了，直接读 git 和 gh。
+type CiState string
+
+const (
+	CiNone    CiState = "none"
+	CiPending CiState = "pending"
+	CiSuccess CiState = "success"
+	CiFailure CiState = "failure"
+)
+
+type PR struct {
+	URL   string `json:"url"`
+	State string `json:"state"`
+}
+
+type Snapshot struct {
+	Dirty    []string `json:"dirty"`
+	Commits  []string `json:"commits"`
+	Unpushed int      `json:"unpushed"` // 不在任何远端分支上的本地提交数
+	PR       *PR      `json:"pr"`
+	CI       CiState  `json:"ci"`
+}
+
+type Check struct {
+	Typename   string `json:"__typename"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"` // 还没跑完时是 null，解码成空串
+	State      string `json:"state"`
+}
+
+var badStates = []string{"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+
+// ClassifyChecks 汇总 CI 状态：失败优先于进行中，进行中优先于成功。
+// gh 的 statusCheckRollup 里混着两种记录：CheckRun（status + conclusion）与 StatusContext（state）。
+func ClassifyChecks(checks []Check) CiState {
+	if len(checks) == 0 {
+		return CiNone
+	}
+	pending := false
+	for _, c := range checks {
+		var r CiState
+		if c.Typename == "StatusContext" || (c.State != "" &amp;&amp; c.Status == "") {
+			s := strings.ToUpper(c.State)
+			switch {
+			case slices.Contains(badStates, s):
+				r = CiFailure
+			case s == "SUCCESS":
+				r = CiSuccess
+			default:
+				r = CiPending
+			}
+		} else if strings.ToUpper(c.Status) != "COMPLETED" {
+			r = CiPending
+		} else if slices.Contains(badStates, strings.ToUpper(c.Conclusion)) {
+			r = CiFailure
+		} else {
+			r = CiSuccess // SUCCESS、NEUTRAL、SKIPPED 都不挡路
+		}
+		if r == CiFailure {
+			return CiFailure
+		}
+		pending = pending || r == CiPending
+	}
+	if pending {
+		return CiPending
+	}
+	return CiSuccess
+}
+
+func lines(s string) []string {
+	if s == "" {
+		return []string{}
+	}
+	return strings.Split(s, "\n")
+}
+
+func TakeSnapshot(ctx context.Context, path, base string) (Snapshot, error) {
+	run := func(cmd ...string) (ShResult, error) { return Sh(ctx, cmd, path, 0) }
+	status, err := run("git", "status", "--porcelain")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	log, err := run("git", "log", "--oneline", "origin/"+base+"..HEAD")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	// 不和 @{u} 比：从 origin/main 建出的分支默认跟踪 origin/main，推送时没加 -u 会把已推送的提交也算进来
+	ahead, err := run("git", "rev-list", "--count", "HEAD", "--not", "--remotes")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	pr, err := run("gh", "pr", "view", "--json", "url,state,statusCheckRollup")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	s := Snapshot{Dirty: lines(status.Stdout), Commits: lines(log.Stdout), CI: CiNone}
+	if ahead.Code == 0 {
+		s.Unpushed, _ = strconv.Atoi(strings.TrimSpace(ahead.Stdout))
+	}
+	if pr.Code == 0 { // 没有 PR 时 gh 以非 0 退出
+		var data struct {
+			URL               string  `json:"url"`
+			State             string  `json:"state"`
+			StatusCheckRollup []Check `json:"statusCheckRollup"`
+		}
+		if err := json.Unmarshal([]byte(pr.Stdout), &amp;data); err != nil {
+			return Snapshot{}, fmt.Errorf("gh pr view 的输出解析失败：%w", err)
+		}
+		s.PR = &amp;PR{URL: data.URL, State: data.State}
+		s.CI = ClassifyChecks(data.StatusCheckRollup)
+	}
+	return s, nil
+}
+
+func Describe(s Snapshot) string {
+	pr := "无 PR"
+	if s.PR != nil {
+		pr = fmt.Sprintf("PR %s %s", s.PR.State, s.PR.URL)
+	}
+	return strings.Join([]string{
+		fmt.Sprintf("未提交 %d 个文件", len(s.Dirty)),
+		fmt.Sprintf("新提交 %d 个", len(s.Commits)),
+		fmt.Sprintf("待推送 %d", s.Unpushed),
+		pr,
+		"CI " + string(s.CI),
+	}, " · ")
 }
 </code></pre>
 
@@ -467,6 +1011,185 @@ export async function runSession(
   return out;
 }
 </code></pre>
+<pre data-title="harness/agent.go"><code class="lang-go">
+package harness
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+// 以 headless 方式启动编码 agent，并把它的事件流变成驾驭器能用的信息。
+// 命令行参数与事件字段以各自的官方文档为准；解析器对不认识的事件只记录、不报错。
+type AgentKind string
+
+const (
+	AgentClaude AgentKind = "claude"
+	AgentCodex  AgentKind = "codex"
+)
+
+// BuildCommand 返回参数列表而不是一整条 shell 命令：提示词作为单个参数传入，不经 shell 拆分。
+func BuildCommand(kind AgentKind, prompt string) []string {
+	if kind == AgentClaude {
+		return []string{
+			"claude", "-p", prompt,
+			"--output-format", "stream-json", "--verbose", // 逐行 JSON 事件；print 模式下流式输出需要 --verbose
+			"--permission-mode", "acceptEdits", // 允许改文件；其余命令按下面的白名单放行
+			// 白名单按练习仓库的构建与测试命令调整；这里假设它是 Go 仓库
+			"--allowedTools", "Bash(go test:*)", "Bash(go vet:*)", "Bash(go build:*)", "Bash(git status:*)", "Bash(git diff:*)",
+			"Bash(git add:*)", "Bash(git commit:*)", "Bash(git push:*)", "Bash(gh pr create:*)", "Bash(gh pr view:*)",
+		}
+	}
+	// Codex：默认只读沙箱，workspace-write 允许写工作区；--json 输出 JSONL 事件
+	return []string{"codex", "exec", "--json", "--sandbox", "workspace-write", prompt}
+}
+
+type EventKind string
+
+const (
+	EventInit   EventKind = "init"
+	EventText   EventKind = "text"
+	EventTool   EventKind = "tool"
+	EventResult EventKind = "result"
+	EventOther  EventKind = "other"
+)
+
+// AgentEvent 是事件流里的一行。Raw 是原始行，原样留档。
+type AgentEvent struct {
+	Kind      EventKind
+	SessionID string
+	Text      string
+	Tool      string
+	CostUSD   float64 // 只有 result 事件有
+	IsError   bool
+	Raw       string
+}
+
+type rawEvent struct {
+	Type      string  `json:"type"`
+	Subtype   *string `json:"subtype"`
+	SessionID string  `json:"session_id"`
+	Message   struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+			Name string `json:"name"`
+		} `json:"content"`
+	} `json:"message"`
+	Result       string  `json:"result"`
+	TotalCostUSD float64 `json:"total_cost_usd"`
+	IsError      bool    `json:"is_error"`
+}
+
+// ParseEventLine 解析一行事件；空行返回 ok=false。
+func ParseEventLine(line string) (AgentEvent, bool) {
+	if strings.TrimSpace(line) == "" {
+		return AgentEvent{}, false
+	}
+	var e rawEvent
+	err := json.Unmarshal([]byte(line), &amp;e)
+	var typeErr *json.UnmarshalTypeError
+	if err != nil &amp;&amp; !errors.As(err, &amp;typeErr) {
+		return AgentEvent{Kind: EventOther, Text: line, Raw: line}, true // 非 JSON 行（例如警告）原样记下
+	}
+	// 类型对不上的字段（例如某个版本把 result 改成了对象）被跳过、保持零值，其余字段照常可用
+	ev := AgentEvent{Kind: EventOther, SessionID: e.SessionID, Raw: line}
+	switch {
+	case e.Type == "system" &amp;&amp; e.Subtype != nil &amp;&amp; *e.Subtype == "init":
+		ev.Kind = EventInit
+	case e.Type == "assistant":
+		var text strings.Builder
+		for _, b := range e.Message.Content {
+			if b.Type == "tool_use" {
+				ev.Kind, ev.Tool = EventTool, b.Name
+				return ev, true
+			}
+			if b.Type == "text" {
+				text.WriteString(b.Text)
+			}
+		}
+		ev.Kind, ev.Text = EventText, text.String()
+	case e.Type == "result":
+		ev.Kind, ev.Text, ev.CostUSD = EventResult, e.Result, e.TotalCostUSD
+		ev.IsError = e.IsError || (e.Subtype != nil &amp;&amp; *e.Subtype != "success")
+	}
+	return ev, true
+}
+
+type SessionOutcome struct {
+	ExitCode  int
+	SessionID string
+	CostUSD   float64
+	FinalText string
+	Tools     int
+}
+
+// RunSession 启动一轮 agent，逐行解析它的事件流并回调 onEvent。超时会杀掉进程，ExitCode 为 -1。
+func RunSession(ctx context.Context, kind AgentKind, cwd, prompt string, onEvent func(AgentEvent), timeout time.Duration) (SessionOutcome, error) {
+	if timeout == 0 {
+		timeout = 45 * time.Minute
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	argv := BuildCommand(kind, prompt)
+	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
+	cmd.Dir = cwd
+	cmd.Stderr = os.Stderr
+	cmd.WaitDelay = 5 * time.Second
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return SessionOutcome{}, err
+	}
+	if err := cmd.Start(); err != nil {
+		return SessionOutcome{}, fmt.Errorf("无法启动 %s：%w", argv[0], err)
+	}
+	out := SessionOutcome{ExitCode: -1}
+	// 一行事件可能很长（工具结果整段带回来），用 ReadString 而不是有行长上限的 Scanner
+	r := bufio.NewReader(stdout)
+	for {
+		line, readErr := r.ReadString('\n')
+		if e, ok := ParseEventLine(line); ok {
+			if e.SessionID != "" {
+				out.SessionID = e.SessionID
+			}
+			switch e.Kind {
+			case EventTool:
+				out.Tools++
+			case EventResult:
+				out.CostUSD, out.FinalText = e.CostUSD, e.Text
+			}
+			onEvent(e)
+		}
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				fmt.Fprintln(os.Stderr, "读取事件流出错：", readErr)
+			}
+			break
+		}
+	}
+	err = cmd.Wait()
+	var exit *exec.ExitError
+	switch {
+	case ctx.Err() != nil:
+		return out, ctx.Err()
+	case err == nil:
+		out.ExitCode = 0
+	case errors.As(err, &amp;exit):
+		out.ExitCode = exit.ExitCode()
+	default:
+		return out, err
+	}
+	return out, nil
+}
+</code></pre>
 <div class="callout note"><b>换成 Codex</b>
 <p><code>codex exec</code> 默认在只读沙箱里运行，<code>--sandbox workspace-write</code> 允许写工作区；<code>--json</code> 输出 JSONL 事件，<code>--output-schema</code> 可以约束最终输出，<code>codex exec resume</code> 用来续跑。它的事件字段与 Claude Code 不同，本页的解析器会把不认识的事件归为 <code>other</code> 并照常记录；成本需要按事件里的 token 用量自己估算。Codex 没有 Claude Code 的 Stop hook，"停下前检查未提交改动"要改由驾驭器在轮后核对时追加一轮来完成。</p></div>
 
@@ -501,6 +1224,66 @@ if (import.meta.main) {
   process.exit(code);
 }
 </code></pre>
+<pre data-title="harness/stop_hook.go"><code class="lang-go">
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+// Claude Code 的 Stop hook：agent 想停下时运行（由 cmd/harness 的 stop-hook 子命令调用）。
+// 有未提交改动 → 退出码 2，stderr 的内容会交回给 agent，它会继续干活；只提醒一次。
+// 注意：退出码 1 不会阻止停止，只有 2 才会。
+type HookInput struct {
+	StopHookActive bool   `json:"stop_hook_active"`
+	Cwd            string `json:"cwd"`
+}
+
+func Decide(input HookInput, dirtyFiles []string) (code int, message string) {
+	// 已经因为 Stop hook 继续过一次了：放行，避免无限循环
+	if input.StopHookActive || len(dirtyFiles) == 0 {
+		return 0, ""
+	}
+	lines := []string{fmt.Sprintf("停下之前还有 %d 个文件的改动没有提交：", len(dirtyFiles))}
+	lines = append(lines, dirtyFiles[:min(len(dirtyFiles), 20)]...)
+	lines = append(lines, "请确认这些改动是否属于本次功能：属于就运行测试后提交，并更新 .harness/progress.md；不属于就还原。")
+	return 2, strings.Join(lines, "\n")
+}
+
+// RunStopHook 是 hook 进程的全部 IO：从 stdin 读 hook 输入，看 git 状态，把提醒写到 stderr，返回退出码。
+func RunStopHook(ctx context.Context, stdin io.Reader, stderr io.Writer) int {
+	var input HookInput
+	if err := json.NewDecoder(stdin).Decode(&amp;input); err != nil {
+		fmt.Fprintln(stderr, "Stop hook 读不到输入：", err)
+		return 1 // 非 2 的错误码不阻止停止，hook 自己出错时不把 agent 卡住
+	}
+	cwd := input.Cwd
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	r, err := Sh(ctx, []string{"git", "status", "--porcelain"}, cwd, 0)
+	if err != nil {
+		fmt.Fprintln(stderr, "Stop hook 无法运行 git：", err)
+		return 1
+	}
+	var dirty []string
+	for _, l := range strings.Split(r.Stdout, "\n") {
+		if strings.TrimSpace(l) != "" &amp;&amp; !strings.Contains(l, ".harness/") {
+			dirty = append(dirty, l)
+		}
+	}
+	code, message := Decide(input, dirty)
+	if message != "" {
+		fmt.Fprintln(stderr, message)
+	}
+	return code
+}
+</code></pre>
 <p>驾驭器在 worktree 里写一份 <code>.claude/settings.local.json</code> 注册它（见 6.9 的 <code>main.ts</code>），格式以官方 hooks 文档为准：</p>
 <pre data-title=".claude/settings.local.json（由驾驭器生成）"><code class="lang-json">
 {
@@ -529,6 +1312,36 @@ export function sessionPrompt(task: CodingTask, session: number): string {
 
 export function initialProgress(task: CodingTask): string {
   return `# ${task.title}\n\n任务 ID：${task.id}\n基线分支：${task.base}\n\n## 验收点\n${task.acceptance.map((a, i) =&gt; `- F${i + 1}：${a}`).join('\n')}\n\n## 待人决定\n\n（无）\n\n## 进度记录\n`;
+}
+</code></pre>
+<pre data-title="harness/prompts.go"><code class="lang-go">
+package harness
+
+import (
+	"fmt"
+	"strings"
+)
+
+// SessionPrompt 是每一轮的开工流程。每一轮都是全新的上下文，状态全靠仓库里的文件传递：功能清单、进度文件、git 历史。
+func SessionPrompt(t CodingTask, session int) string {
+	return fmt.Sprintf(`你在为任务「%s」工作，这是第 %d 轮。你的上下文是全新的，先按顺序做：
+1. 运行 pwd，阅读 .harness/progress.md 和 git log --oneline -20，了解之前做到哪。
+2. 阅读 .harness/features.json，选出一条 passes 为 false 的功能，这一轮只做这一条。
+3. 实现它，并运行 %s 验证；需要端到端检查的，按功能描述实际操作一遍，不要只看单元测试。
+4. 确认通过后，把这一条的 passes 改为 true。features.json 里除 passes 外的任何内容都不许改、不许删条目。
+5. 提交改动（一个功能一个提交），推送分支；还没有 PR 时用 gh pr create 开一个草稿 PR。
+6. 在 .harness/progress.md 末尾追加：本轮做了什么、怎么验证的、下一轮该注意什么。
+如果遇到无法独立决定的问题（需求有歧义、需要密钥、需要改与任务无关的代码），把问题写进 progress.md 的"待人决定"一节后停下，不要猜。`,
+		t.Title, session, strings.Join(t.Verify, " "))
+}
+
+func InitialProgress(t CodingTask) string {
+	var acceptance strings.Builder
+	for i, a := range t.Acceptance {
+		fmt.Fprintf(&amp;acceptance, "- F%d：%s\n", i+1, a)
+	}
+	return fmt.Sprintf("# %s\n\n任务 ID：%s\n基线分支：%s\n\n## 验收点\n%s\n## 待人决定\n\n（无）\n\n## 进度记录\n",
+		t.Title, t.ID, t.Base, acceptance.String())
 }
 </code></pre>
 
@@ -634,6 +1447,279 @@ if (done &amp;&amp; confirmByTyping('删除工作目录？分支与 PR 保留。
   }
 }
 </code></pre>
+<pre data-title="cmd/harness/main.go"><code class="lang-go">
+// 用法：go run ./cmd/harness tasks/export-filter.json
+// 子命令 stop-hook 是给 Claude Code 调用的 Stop hook，驾驭器会把它写进 worktree 的 .claude/settings.local.json。
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"agentlab/harness"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if len(os.Args) == 2 &amp;&amp; os.Args[1] == "stop-hook" {
+		os.Exit(harness.RunStopHook(ctx, os.Stdin, os.Stderr))
+	}
+	if err := run(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "✗", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context) error {
+	if len(os.Args) != 2 {
+		return errors.New("用法：go run ./cmd/harness &lt;任务文件.json&gt;")
+	}
+	task, err := harness.LoadTask(os.Args[1])
+	if err != nil {
+		return err
+	}
+	wtPath, err := harness.WorktreePath(task)
+	if err != nil {
+		return err
+	}
+
+	// ---- 1. 人确认后才启动 ----
+	fmt.Printf("任务：%s\n仓库：%s（基于 %s，新分支 %s）\n", task.Title, task.Repo, task.Base, harness.BranchName(task))
+	fmt.Printf("工作目录：%s\n执行方：%s，最多 %d 轮，预算 $%g\n验收点：\n", wtPath, task.Agent, task.MaxSessions, task.MaxCostUSD)
+	for i, a := range task.Acceptance {
+		fmt.Printf("  F%d. %s\n", i+1, a)
+	}
+	if !harness.ConfirmByTyping("确认启动？", task.ID) {
+		return nil
+	}
+
+	// ---- 2. 隔离的工作目录与驾驭文件 ----
+	wt, err := harness.CreateWorktree(ctx, task)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(wt, ".harness")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	featuresFile := filepath.Join(dir, "features.json")
+	if _, err := os.Stat(featuresFile); errors.Is(err, fs.ErrNotExist) {
+		if err := writeJSON(featuresFile, harness.InitFeatures(task.Acceptance)); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "progress.md"), []byte(harness.InitialProgress(task)), 0o644); err != nil {
+			return err
+		}
+	}
+	if task.Agent == string(harness.AgentClaude) {
+		if err := writeHookSettings(wt); err != nil {
+			return err
+		}
+	}
+	events := filepath.Join(dir, "events.jsonl")
+	record := func(typ string, data map[string]any) {
+		data["ts"], data["type"] = time.Now().UTC().Format(time.RFC3339Nano), typ
+		if err := appendJSONLine(events, data); err != nil {
+			fmt.Fprintln(os.Stderr, "  ! 事件记录写入失败：", err)
+		}
+	}
+
+	// ---- 3. 逐轮推进：每轮一个全新上下文，只做一个功能 ----
+	spent := 0.0
+	stalled := 0
+	for session := 1; session &lt;= task.MaxSessions; session++ {
+		before, err := readFeatures(featuresFile)
+		if err != nil {
+			return err
+		}
+		if harness.AllPass(before) {
+			break
+		}
+		prev, err := harness.TakeSnapshot(ctx, wt, task.Base)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("\n== 第 %d 轮 ==\n", session)
+		outcome, err := harness.RunSession(ctx, harness.AgentKind(task.Agent), wt, harness.SessionPrompt(task, session), func(e harness.AgentEvent) {
+			if e.Kind == harness.EventTool {
+				fmt.Printf("  · %s\n", e.Tool)
+			}
+			record("agent", map[string]any{"session": session, "kind": e.Kind, "tool": e.Tool, "text": truncate(e.Text, 500)})
+		}, 0)
+		if err != nil {
+			return err
+		}
+		spent += outcome.CostUSD
+
+		// 功能清单只许改 passes：越权的改动恢复，合法的保留
+		after, _ := os.ReadFile(featuresFile) // 读不到（被删了）也按越权处理
+		if violations := harness.CheckIntegrity(before, after); len(violations) &gt; 0 {
+			if err := writeJSON(featuresFile, harness.Repair(before, after)); err != nil {
+				return err
+			}
+			record("violation", map[string]any{"session": session, "violations": violations})
+			fmt.Fprintf(os.Stderr, "  ! 功能清单被越权修改，已恢复：%s\n", strings.Join(violations, "；"))
+		}
+		snap, err := harness.TakeSnapshot(ctx, wt, task.Base)
+		if err != nil {
+			return err
+		}
+		features, err := readFeatures(featuresFile)
+		if err != nil {
+			return err
+		}
+		record("session", map[string]any{"session": session, "exitCode": outcome.ExitCode, "costUsd": outcome.CostUSD, "sessionId": outcome.SessionID, "snapshot": snap})
+		fmt.Printf("  %s · 功能 %d/%d · 累计 $%.2f\n", harness.Describe(snap), countPassed(features), len(features), spent)
+
+		// 刹车：超预算、连续两轮没有任何新提交
+		if spent &gt;= task.MaxCostUSD {
+			fmt.Fprintln(os.Stderr, "已达预算上限，停止。")
+			break
+		}
+		if len(snap.Commits) &gt; len(prev.Commits) {
+			stalled = 0
+		} else {
+			stalled++
+		}
+		if stalled &gt;= 2 {
+			fmt.Fprintln(os.Stderr, `连续两轮没有新提交，停下等人看 .harness/progress.md 的"待人决定"。`)
+			break
+		}
+	}
+
+	// ---- 4. 独立复核：不采信 agent 的自述 ----
+	features, err := readFeatures(featuresFile)
+	if err != nil {
+		return err
+	}
+	verify, err := harness.Sh(ctx, task.Verify, wt, 15*time.Minute)
+	if err != nil {
+		return err
+	}
+	snap, err := harness.TakeSnapshot(ctx, wt, task.Base)
+	if err != nil {
+		return err
+	}
+	fmt.Println("\n== 复核 ==")
+	for _, f := range features {
+		mark := "✗"
+		if f.Passes {
+			mark = "✓"
+		}
+		fmt.Printf("  %s %s %s\n", mark, f.ID, f.Description)
+	}
+	verdict := "通过"
+	if verify.Code != 0 {
+		verdict = fmt.Sprintf("失败（%d）", verify.Code)
+	}
+	fmt.Printf("  复核命令 %s：%s\n  %s\n", strings.Join(task.Verify, " "), verdict, harness.Describe(snap))
+	done := harness.AllPass(features) &amp;&amp; verify.Code == 0 &amp;&amp; len(snap.Dirty) == 0 &amp;&amp; snap.CI != harness.CiFailure
+	record("verify", map[string]any{"done": done, "verifyCode": verify.Code, "snapshot": snap, "spent": spent})
+	if !done {
+		fmt.Println("\n结论：还不能交付，见上面未通过的项。")
+		return nil
+	}
+	fmt.Println("\n结论：可以交给人评审 PR。")
+
+	// ---- 5. 收尾清理（需确认，且有未保存的工作时拒绝） ----
+	if !harness.ConfirmByTyping("删除工作目录？分支与 PR 保留。", "remove") {
+		return nil
+	}
+	check, err := harness.CheckRemovable(ctx, wt)
+	if err != nil {
+		return err
+	}
+	if !check.OK {
+		fmt.Fprintf(os.Stderr, "不删除：\n%s\n", strings.Join(check.Reasons, "\n"))
+		return nil
+	}
+	archive, err := harness.RemoveWorktree(ctx, task)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("已删除工作目录；功能清单、进度与事件记录归档在 %s\n", archive)
+	return nil
+}
+
+// writeHookSettings 注册 Stop hook，命令就是驾驭器自己的 stop-hook 子命令。
+// 用 go run 时可执行文件在临时目录，驾驭器运行期间一直在；每次启动都会重写这份设置。
+func writeHookSettings(wt string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(wt, ".claude"), 0o755); err != nil {
+		return err
+	}
+	hook := map[string]any{"type": "command", "command": shellQuote(exe) + " stop-hook"}
+	settings := map[string]any{"hooks": map[string]any{"Stop": []any{map[string]any{"hooks": []any{hook}}}}}
+	return writeJSON(filepath.Join(wt, ".claude", "settings.local.json"), settings)
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func readFeatures(path string) ([]harness.Feature, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var fs []harness.Feature
+	if err := json.Unmarshal(raw, &amp;fs); err != nil {
+		return nil, fmt.Errorf("%s 不是合法的功能清单：%w", path, err)
+	}
+	return fs, nil
+}
+
+func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(b, '\n'), 0o644)
+}
+
+func appendJSONLine(path string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(append(b, '\n'))
+	return err
+}
+
+func countPassed(fs []harness.Feature) int {
+	n := 0
+	for _, f := range fs {
+		if f.Passes {
+			n++
+		}
+	}
+	return n
+}
+
+func truncate(s string, n int) string {
+	if r := []rune(s); len(r) &gt; n {
+		return string(r[:n])
+	}
+	return s
+}
+</code></pre>
 
 <h2>7 · 测试</h2>
 <p>驾驭器里能纯函数化的都抽出来测；Stop hook 额外在临时 git 仓库里作为真实脚本跑一遍，确认退出码与 stdin 读取都对。真正启动 agent 的部分不进单元测试，用练习仓库实跑验收。</p>
@@ -733,6 +1819,210 @@ describe('任务文件', () =&gt; {
     expect(ok).toMatchObject({ base: 'main', agent: 'claude', maxSessions: 8 });
   });
 });
+</code></pre>
+<pre data-title="harness/harness_test.go"><code class="lang-go">
+package harness_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"agentlab/harness"
+)
+
+var ctx = context.Background()
+
+// 测试二进制带上这个环境变量启动时，自己就充当 Stop hook 进程，用来测真实的 stdin 与退出码。
+const hookEnv = "HARNESS_TEST_RUN_STOP_HOOK"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(hookEnv) == "1" {
+		os.Exit(harness.RunStopHook(context.Background(), os.Stdin, os.Stderr))
+	}
+	os.Exit(m.Run())
+}
+
+// ---- 功能清单 ----
+
+var before = harness.InitFeatures([]string{"导出支持按部门筛选", "筛选条件写进文件名"})
+
+func mustJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// 拦：只改 passes 的合法更新被误判为越权
+func TestOnlyPassesChangedIsFine(t *testing.T) {
+	after := slices.Clone(before)
+	after[0].Passes = true
+	if v := harness.CheckIntegrity(before, mustJSON(t, after)); len(v) != 0 {
+		t.Fatalf("误报违规：%v", v)
+	}
+}
+
+// 拦：agent 改写验收描述、删掉做不出来的条目来"完成"任务
+func TestRewriteOrDeleteIsViolationAndRepairKeepsPasses(t *testing.T) {
+	after := mustJSON(t, []map[string]any{{"id": "F1", "description": "导出支持筛选（部门筛选另行处理）", "passes": true}})
+	if v := harness.CheckIntegrity(before, after); len(v) &lt; 2 {
+		t.Fatalf("应至少两条违规，得到 %v", v)
+	}
+	want := []harness.Feature{
+		{ID: "F1", Description: "导出支持按部门筛选", Passes: true},
+		{ID: "F2", Description: "筛选条件写进文件名", Passes: false},
+	}
+	if got := harness.Repair(before, after); !reflect.DeepEqual(got, want) {
+		t.Fatalf("修复结果 %+v", got)
+	}
+}
+
+// ---- Stop hook ----
+
+// 拦：有未提交改动时放行，agent 宣布完成但改动没保存
+func TestStopHookBlocksWithDirtyFiles(t *testing.T) {
+	if code, _ := harness.Decide(harness.HookInput{}, []string{" M src/export.go"}); code != 2 {
+		t.Fatalf("退出码 %d，应为 2", code)
+	}
+}
+
+// 拦：每次都阻止，agent 永远停不下来
+func TestStopHookAllowsAfterOneContinuation(t *testing.T) {
+	if code, _ := harness.Decide(harness.HookInput{StopHookActive: true}, []string{" M src/export.go"}); code != 0 {
+		t.Fatalf("退出码 %d，应为 0", code)
+	}
+}
+
+// 拦：hook 进程本身的 IO 写错（读不到 stdin、退出码不对）
+func TestStopHookAsRealProcess(t *testing.T) {
+	repo := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init 失败：%v %s", err, out)
+	}
+	run := func(input harness.HookInput) (int, string) {
+		cmd := exec.Command(os.Args[0])
+		cmd.Env = append(os.Environ(), hookEnv+"=1")
+		cmd.Stdin = bytes.NewReader(mustJSON(t, input))
+		var stderr bytes.Buffer
+		cmd.Stderr = &amp;stderr
+		err := cmd.Run()
+		var exit *exec.ExitError
+		if err != nil &amp;&amp; !errors.As(err, &amp;exit) {
+			t.Fatal(err)
+		}
+		return cmd.ProcessState.ExitCode(), stderr.String()
+	}
+	if code, msg := run(harness.HookInput{Cwd: repo}); code != 0 {
+		t.Fatalf("干净仓库退出码 %d：%s", code, msg)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, msg := run(harness.HookInput{Cwd: repo})
+	if code != 2 || !strings.Contains(msg, "a.txt") {
+		t.Fatalf("有改动时退出码 %d，stderr：%s", code, msg)
+	}
+	if code, _ := run(harness.HookInput{Cwd: repo, StopHookActive: true}); code != 0 {
+		t.Fatalf("续跑过一次后退出码 %d，应为 0", code)
+	}
+}
+
+// ---- CI 状态 ----
+
+// 拦：有一个检查失败却报"通过"，或还在跑就报"通过"
+func TestClassifyChecks(t *testing.T) {
+	run := func(status, conclusion string) harness.Check {
+		return harness.Check{Typename: "CheckRun", Status: status, Conclusion: conclusion}
+	}
+	status := func(state string) harness.Check { return harness.Check{Typename: "StatusContext", State: state} }
+	cases := []struct {
+		checks []harness.Check
+		want   harness.CiState
+	}{
+		{nil, harness.CiNone},
+		{[]harness.Check{run("COMPLETED", "SUCCESS"), run("IN_PROGRESS", "")}, harness.CiPending},
+		{[]harness.Check{run("IN_PROGRESS", ""), status("FAILURE")}, harness.CiFailure},
+		{[]harness.Check{run("COMPLETED", "SKIPPED"), status("SUCCESS")}, harness.CiSuccess},
+	}
+	for i, c := range cases {
+		if got := harness.ClassifyChecks(c.checks); got != c.want {
+			t.Errorf("第 %d 组：得到 %s，应为 %s", i+1, got, c.want)
+		}
+	}
+}
+
+// ---- 事件流解析 ----
+
+// 拦：成本、会话 id 取不到，预算刹车形同虚设
+func TestParseResultEvent(t *testing.T) {
+	line := `{"type":"result","subtype":"success","is_error":false,"result":"完成 F1","session_id":"s1","total_cost_usd":0.42}`
+	e, ok := harness.ParseEventLine(line)
+	if !ok || e.Kind != harness.EventResult || e.CostUSD != 0.42 || e.SessionID != "s1" || e.IsError {
+		t.Fatalf("得到 %+v", e)
+	}
+}
+
+// 拦：遇到不认识的事件或非 JSON 行就崩溃
+func TestUnknownAndNonJSONLines(t *testing.T) {
+	for _, line := range []string{`{"type":"stream_event"}`, "warning: something"} {
+		if e, ok := harness.ParseEventLine(line); !ok || e.Kind != harness.EventOther {
+			t.Errorf("%s 应归为 other，得到 %+v", line, e)
+		}
+	}
+	// 字段类型和预期不同（result 成了对象）时，其余字段照常取出
+	if e, _ := harness.ParseEventLine(`{"type":"result","result":{"x":1},"total_cost_usd":0.1}`); e.Kind != harness.EventResult || e.CostUSD != 0.1 {
+		t.Errorf("得到 %+v", e)
+	}
+	if _, ok := harness.ParseEventLine(""); ok {
+		t.Error("空行应被忽略")
+	}
+}
+
+// 拦：把工具调用当成普通文本，工具计数和进度显示失真
+func TestParseToolUse(t *testing.T) {
+	e, _ := harness.ParseEventLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{}}]}}`)
+	if e.Kind != harness.EventTool || e.Tool != "Edit" {
+		t.Fatalf("得到 %+v", e)
+	}
+}
+
+// 拦：提示词被拆成多个参数，或忘了要求逐行 JSON 输出
+func TestPromptIsSingleArgument(t *testing.T) {
+	cmd := harness.BuildCommand(harness.AgentClaude, "做 F1；不要改 features 的描述")
+	if got := cmd[slices.Index(cmd, "-p")+1]; got != "做 F1；不要改 features 的描述" {
+		t.Fatalf("-p 后面是 %q", got)
+	}
+	if !slices.Contains(cmd, "stream-json") {
+		t.Fatal("没有要求 stream-json 输出")
+	}
+}
+
+// ---- 任务文件 ----
+
+// 拦：任务 id 带空格或斜杠，拼进分支名和目录后出问题；缺省值没生效
+func TestTaskIDSafeAndDefaults(t *testing.T) {
+	if _, err := harness.ParseTask([]byte(`{"id":"Export Filter","title":"t","repo":"/r","acceptance":["a"],"verify":["go","test"]}`)); err == nil {
+		t.Fatal("带空格和大写的 id 应被拒绝")
+	}
+	task, err := harness.ParseTask([]byte(`{"id":"export-filter","title":"t","repo":"/r","acceptance":["a"],"verify":["go","test"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Base != "main" || task.Agent != "claude" || task.MaxSessions != 8 {
+		t.Fatalf("缺省值没生效：%+v", task)
+	}
+}
 </code></pre>
 
 <div class="quiz" data-answer="4">

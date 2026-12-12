@@ -189,6 +189,163 @@ export function findFreeSlots(
   return slots.slice(0, q.limit);
 }
 </code></pre>
+<pre data-title="mcpserver/calendar.go"><code class="lang-go">
+// Package mcpserver 是 P5 的日程 MCP 服务。本文件是日程数据与查询逻辑，与 MCP 无关，单独可测。
+package mcpserver
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"time"
+)
+
+// 时间在线上一律是 ISO 8601 字符串（UTC）；只在计算时解析成 time.Time。
+type Event struct {
+	ID        string   `json:"id"`
+	Title     string   `json:"title"`
+	Start     string   `json:"start"`
+	End       string   `json:"end"`
+	Attendees []string `json:"attendees"`
+}
+
+type Slot struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
+var SampleEvents = []Event{
+	{ID: "e1", Title: "周会", Start: "2026-12-01T09:00:00Z", End: "2026-12-01T10:00:00Z", Attendees: []string{"me", "alice", "bob"}},
+	{ID: "e2", Title: "月报评审", Start: "2026-12-01T14:00:00Z", End: "2026-12-01T15:30:00Z", Attendees: []string{"me", "carol"}},
+	{ID: "e3", Title: "客户电话", Start: "2026-12-02T10:30:00Z", End: "2026-12-02T11:00:00Z", Attendees: []string{"me"}},
+}
+
+type Hours struct {
+	Start        string `json:"start"`
+	End          string `json:"end"`
+	Timezone     string `json:"timezone"`
+	WeekdaysOnly bool   `json:"weekdaysOnly"`
+}
+
+var WorkingHours = Hours{Start: "09:00", End: "18:00", Timezone: "UTC", WeekdaysOnly: true}
+
+// isoMillis 与 JS 的 toISOString 同格式：毫秒精度、UTC、以 Z 结尾。
+const isoMillis = "2006-01-02T15:04:05.000Z"
+
+func clockOf(hhmm string) time.Duration {
+	t, err := time.Parse("15:04", hhmm)
+	if err != nil {
+		panic("工作时间配置写错了：" + hhmm)
+	}
+	return time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute
+}
+
+func parseRange(from, to string) (time.Time, time.Time, error) {
+	a, errA := time.Parse(time.RFC3339, from)
+	b, errB := time.Parse(time.RFC3339, to)
+	if errA != nil || errB != nil {
+		return a, b, errors.New("时间格式无效，请使用 ISO 8601，例如 2026-12-01T09:00:00Z")
+	}
+	if !a.Before(b) {
+		return a, b, errors.New("from 必须早于 to")
+	}
+	if b.Sub(a) &gt; 31*24*time.Hour {
+		return a, b, errors.New("查询范围不能超过 31 天，请缩小范围")
+	}
+	return a.UTC(), b.UTC(), nil
+}
+
+func span(e Event) (time.Time, time.Time) {
+	s, _ := time.Parse(time.RFC3339, e.Start)
+	t, _ := time.Parse(time.RFC3339, e.End)
+	return s, t
+}
+
+// ListEvents 列出与 [from, to) 有交集的日程；keyword 为 nil 表示不过滤。结果永远不是 nil。
+func ListEvents(events []Event, from, to string, keyword *string) ([]Event, error) {
+	a, b, err := parseRange(from, to)
+	if err != nil {
+		return nil, err
+	}
+	out := []Event{}
+	for _, e := range events {
+		s, t := span(e)
+		if t.After(a) &amp;&amp; s.Before(b) &amp;&amp; (keyword == nil || strings.Contains(e.Title, *keyword)) {
+			out = append(out, e)
+		}
+	}
+	slices.SortFunc(out, func(x, y Event) int {
+		sx, _ := span(x)
+		sy, _ := span(y)
+		return sx.Compare(sy)
+	})
+	return out, nil
+}
+
+type SlotQuery struct {
+	From            string
+	To              string
+	DurationMinutes int
+	Limit           int
+}
+
+// FindFreeSlots 在工作时间内找出能容纳 DurationMinutes 的空档，每个空档只给最早的一个时段。结果永远不是 nil。
+func FindFreeSlots(events []Event, q SlotQuery) ([]Slot, error) {
+	from, to, err := parseRange(q.From, q.To)
+	if err != nil {
+		return nil, err
+	}
+	need := time.Duration(q.DurationMinutes) * time.Minute
+	type interval struct{ s, e time.Time }
+	var busy []interval
+	for _, ev := range events {
+		s, e := span(ev)
+		if e.After(from) &amp;&amp; s.Before(to) {
+			busy = append(busy, interval{s, e})
+		}
+	}
+	slices.SortFunc(busy, func(x, y interval) int { return x.s.Compare(y.s) })
+
+	slots := []Slot{}
+	push := func(start time.Time) {
+		slots = append(slots, Slot{Start: start.Format(isoMillis), End: start.Add(need).Format(isoMillis)})
+	}
+	for day := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC); day.Before(to) &amp;&amp; len(slots) &lt; q.Limit; day = day.AddDate(0, 0, 1) {
+		if wd := day.Weekday(); WorkingHours.WeekdaysOnly &amp;&amp; (wd == time.Saturday || wd == time.Sunday) {
+			continue
+		}
+		cursor := later(from, day.Add(clockOf(WorkingHours.Start)))
+		dayEnd := earlier(to, day.Add(clockOf(WorkingHours.End)))
+		for _, b := range busy {
+			if !b.e.After(cursor) || !b.s.Before(dayEnd) {
+				continue
+			}
+			if b.s.Sub(cursor) &gt;= need {
+				push(cursor)
+			}
+			cursor = later(cursor, b.e)
+		}
+		if dayEnd.Sub(cursor) &gt;= need {
+			push(cursor)
+		}
+	}
+	return slots[:min(len(slots), q.Limit)], nil
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func earlier(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+</code></pre>
 
 <h3>5.2 MCP Server：注册工具与资源</h3>
 <p>几个设计要点，都来自第 3 章的工具设计原则：</p>
@@ -301,6 +458,201 @@ server.registerResource(
 
 await server.connect(new StdioServerTransport());
 log('已就绪');
+</code></pre>
+<pre data-title="mcpserver/server.go"><code class="lang-go">
+package mcpserver
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"agentlab/schema"
+)
+
+// stdio 传输下 stdout 专用于协议消息：日志一律写 stderr，否则客户端会解析失败。
+var logger = log.New(os.Stderr, "[calendar] ", 0)
+
+type listEventsInput struct {
+	From    string  `json:"from" jsonschema:"ISO 8601 UTC 时间，例如 2026-12-01T09:00:00Z"`
+	To      string  `json:"to" jsonschema:"ISO 8601 UTC 时间，例如 2026-12-01T09:00:00Z"`
+	Keyword *string `json:"keyword" jsonschema:"标题关键词；不过滤时传 null"`
+}
+
+type listEventsOutput struct {
+	Events []Event `json:"events"`
+}
+
+type findFreeSlotsInput struct {
+	From            string `json:"from" jsonschema:"ISO 8601 UTC 时间，例如 2026-12-01T09:00:00Z"`
+	To              string `json:"to" jsonschema:"ISO 8601 UTC 时间，例如 2026-12-01T09:00:00Z"`
+	DurationMinutes int    `json:"durationMinutes" jsonschema:"会议时长，15–240 分钟"`
+	Limit           int    `json:"limit" jsonschema:"最多返回几个时段，1–10"`
+}
+
+type findFreeSlotsOutput struct {
+	Slots []Slot `json:"slots"`
+}
+
+type createDraftInput struct {
+	Title     string   `json:"title"`
+	Start     string   `json:"start" jsonschema:"ISO 8601 UTC 时间，例如 2026-12-01T09:00:00Z"`
+	End       string   `json:"end" jsonschema:"ISO 8601 UTC 时间，例如 2026-12-01T09:00:00Z"`
+	Attendees []string `json:"attendees"`
+	Agenda    *string  `json:"agenda"`
+}
+
+type Draft struct {
+	ID        string   `json:"id"`
+	Status    string   `json:"status"` // 恒为 draft
+	Title     string   `json:"title"`
+	Start     string   `json:"start"`
+	End       string   `json:"end"`
+	Attendees []string `json:"attendees"`
+	Agenda    *string  `json:"agenda"`
+}
+
+type createDraftOutput struct {
+	Draft Draft `json:"draft"`
+}
+
+// inputSchema 从 Go 类型推导 JSON Schema（与 agent-lab 其他地方同一套规则），Go 类型表达不了的约束在 edit 里补。
+// SDK 收到调用时先按它校验参数，不合格直接返回 invalid params 错误，处理函数根本不会执行。
+func inputSchema[T any](edit func(s *jsonschema.Schema)) map[string]any {
+	return schema.For[T](func(s *jsonschema.Schema) {
+		for _, name := range []string{"from", "to", "start", "end"} {
+			if p, ok := s.Properties[name]; ok {
+				p.Format = "date-time"
+			}
+		}
+		if edit != nil {
+			edit(s)
+		}
+	}).JSON()
+}
+
+func between(s *jsonschema.Schema, lo, hi float64) {
+	s.Minimum, s.Maximum = jsonschema.Ptr(lo), jsonschema.Ptr(hi)
+}
+
+var readOnly = &amp;mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: jsonschema.Ptr(false)}
+
+// New 构造日程 MCP 服务：3 个工具 + 1 个资源。两个只读工具；起草工具只产出草稿，不写日历——这就是最小权限。
+func New() *mcp.Server {
+	s := mcp.NewServer(&amp;mcp.Implementation{Name: "calendar", Version: "0.1.0"}, nil)
+
+	mcp.AddTool(s, &amp;mcp.Tool{
+		Name:         "list_events",
+		Title:        "列出日程",
+		Description:  `列出时间范围内的日程（最多 31 天），可按标题关键词过滤。用于回答"某天有什么会""某个会在什么时候"。只读。`,
+		InputSchema:  inputSchema[listEventsInput](nil),
+		OutputSchema: schema.For[listEventsOutput](nil).JSON(),
+		Annotations:  readOnly,
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in listEventsInput) (*mcp.CallToolResult, listEventsOutput, error) {
+		events, err := ListEvents(SampleEvents, in.From, in.To, in.Keyword)
+		if err != nil {
+			return nil, listEventsOutput{}, err // 普通错误由 SDK 包成 isError 的结果，模型能看到并修正
+		}
+		text := "这段时间没有日程。"
+		if len(events) &gt; 0 {
+			lines := make([]string, len(events))
+			for i, e := range events {
+				lines[i] = fmt.Sprintf("%s ~ %s %s（%d 人）", e.Start, e.End, e.Title, len(e.Attendees))
+			}
+			text = strings.Join(lines, "\n")
+		}
+		return textResult(text), listEventsOutput{Events: events}, nil
+	})
+
+	mcp.AddTool(s, &amp;mcp.Tool{
+		Name:        "find_free_slots",
+		Title:       "查找空闲时段",
+		Description: "在工作日 09:00–18:00（UTC）内查找能容纳指定时长的空闲时段，按时间先后返回。用于安排会议前找时间。只读。",
+		InputSchema: inputSchema[findFreeSlotsInput](func(s *jsonschema.Schema) {
+			between(s.Properties["durationMinutes"], 15, 240)
+			between(s.Properties["limit"], 1, 10)
+		}),
+		OutputSchema: schema.For[findFreeSlotsOutput](nil).JSON(),
+		Annotations:  readOnly,
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in findFreeSlotsInput) (*mcp.CallToolResult, findFreeSlotsOutput, error) {
+		slots, err := FindFreeSlots(SampleEvents, SlotQuery(in))
+		if err != nil {
+			return nil, findFreeSlotsOutput{}, err
+		}
+		text := "没有符合条件的空闲时段。可以放宽时间范围或缩短时长。"
+		if len(slots) &gt; 0 {
+			lines := make([]string, len(slots))
+			for i, sl := range slots {
+				lines[i] = fmt.Sprintf("%d. %s ~ %s", i+1, sl.Start, sl.End)
+			}
+			text = strings.Join(lines, "\n")
+		}
+		return textResult(text), findFreeSlotsOutput{Slots: slots}, nil
+	})
+
+	mcp.AddTool(s, &amp;mcp.Tool{
+		Name:        "create_event_draft",
+		Title:       "起草会议邀请",
+		Description: "生成一份会议邀请草稿，供用户确认。不会写入日历、不会通知任何人；真正创建需要用户在应用里批准。",
+		InputSchema: inputSchema[createDraftInput](func(s *jsonschema.Schema) {
+			s.Properties["title"].MinLength, s.Properties["title"].MaxLength = jsonschema.Ptr(1), jsonschema.Ptr(80)
+			s.Properties["attendees"].MaxItems = jsonschema.Ptr(20)
+			s.Properties["agenda"].MaxLength = jsonschema.Ptr(500)
+		}),
+		OutputSchema: schema.For[createDraftOutput](func(s *jsonschema.Schema) {
+			s.Properties["draft"].Properties["status"].Enum = []any{"draft"}
+		}).JSON(),
+		Annotations: &amp;mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: jsonschema.Ptr(false)},
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in createDraftInput) (*mcp.CallToolResult, createDraftOutput, error) {
+		start, errS := time.Parse(time.RFC3339, in.Start)
+		end, errE := time.Parse(time.RFC3339, in.End)
+		if errS != nil || errE != nil {
+			return nil, createDraftOutput{}, errors.New("时间格式无效，请使用 ISO 8601，例如 2026-12-01T09:00:00Z")
+		}
+		if !start.Before(end) {
+			return nil, createDraftOutput{}, errors.New("start 必须早于 end")
+		}
+		draft := Draft{ID: "draft-" + strings.ToLower(rand.Text()), Status: "draft", Title: in.Title, Start: in.Start, End: in.End,
+			Attendees: in.Attendees, Agenda: in.Agenda}
+		logger.Println("生成草稿", draft.ID)
+		text := fmt.Sprintf("已生成草稿 %s（未写入日历）：%s %s ~ %s", draft.ID, in.Title, in.Start, in.End)
+		return textResult(text), createDraftOutput{Draft: draft}, nil
+	})
+
+	s.AddResource(&amp;mcp.Resource{
+		Name:     "working-hours",
+		Title:    "工作时间规则",
+		URI:      "calendar://policy/working-hours",
+		MIMEType: "application/json",
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		raw, err := json.Marshal(WorkingHours)
+		if err != nil {
+			return nil, err
+		}
+		return &amp;mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "application/json", Text: string(raw)}}}, nil
+	})
+	return s
+}
+
+// textResult 给人（和模型）读的文字；机读的 structuredContent 由 SDK 从处理函数返回的 Out 值填上。
+func textResult(text string) *mcp.CallToolResult {
+	return &amp;mcp.CallToolResult{Content: []mcp.Content{&amp;mcp.TextContent{Text: text}}}
+}
+
+// Serve 在 stdin/stdout 上运行服务，直到客户端断开或 ctx 取消。
+func Serve(ctx context.Context) error {
+	logger.Println("已就绪")
+	return New().Run(ctx, &amp;mcp.StdioTransport{})
+}
 </code></pre>
 <p>工具处理函数里抛出的错误，SDK 会转成 <code>isError: true</code> 的工具结果返回给客户端，而不是让连接断掉——模型能读到"start 必须早于 end"并自己修正参数。</p>
 
@@ -422,6 +774,217 @@ if (import.meta.main &amp;&amp; process.argv.includes('--pin')) {
   await client.close();
 }
 </code></pre>
+<pre data-title="mcpclient/client.go"><code class="lang-go">
+// Package mcpclient 连接 MCP 服务，把它的工具带着防护转成 agent-lab 的 tools.Tool：
+// 允许列表、定义锁定（哈希）、命名空间前缀、描述限长、结果截断。
+package mcpclient
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"agentlab/model"
+	"agentlab/tools"
+)
+
+type ServerConfig struct {
+	Name       string            // 命名空间前缀，只允许小写字母、数字和连字符
+	AllowTools []string          // 允许暴露给模型的工具（server 端原名）
+	Pins       map[string]string // 工具原名 → 已批准的定义哈希
+}
+
+const (
+	MaxResultChars      = 6000
+	MaxDescriptionChars = 1024
+)
+
+// PinError 表示工具定义与已批准的不一致：描述被投毒，或 server 悄悄升级了。用 errors.As 判断。
+type PinError struct {
+	Server, Tool, Expected, Actual string
+}
+
+func (e *PinError) Error() string {
+	expected := e.Expected
+	if expected == "" {
+		expected = "未登记"
+	}
+	return fmt.Sprintf("工具 %s/%s 的定义与已批准的不一致（期望 %s，实际 %s）。"+
+		"请审阅新的描述与 schema，确认无误后运行 go run ./cmd/mcp --pin 更新 mcp-lock.json。", e.Server, e.Tool, expected, e.Actual)
+}
+
+// HashToolDefinition 对名字、描述、输入 schema 取哈希。json.Marshal 会给 map 的键排序，同一份定义总得到同一个哈希。
+func HashToolDefinition(t *mcp.Tool) (string, error) {
+	canonical, err := json.Marshal(struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		InputSchema any    `json:"inputSchema"`
+	}{t.Name, t.Description, t.InputSchema})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// TruncateResult 截断过长的结果，并告诉模型怎样拿到更小的结果，而不是把大结果原样塞进上下文。
+func TruncateResult(text string, max int) string {
+	n := utf8.RuneCountInString(text)
+	if n &lt;= max {
+		return text
+	}
+	return fmt.Sprintf("%s\n…[结果已截断：原文 %d 字，只显示前 %d 字。请缩小时间范围或加关键词后重试]", string([]rune(text)[:max]), n, max)
+}
+
+// ResultToText 把 MCP 的调用结果转成给模型看的文字：文本块原样拼接，其他类型的块只留一个占位。
+func ResultToText(res *mcp.CallToolResult) (text string, isError bool) {
+	var parts []string
+	for _, c := range res.Content {
+		if t, ok := c.(*mcp.TextContent); ok {
+			parts = append(parts, t.Text)
+			continue
+		}
+		var head struct {
+			Type string `json:"type"`
+		}
+		raw, _ := c.MarshalJSON()
+		_ = json.Unmarshal(raw, &amp;head)
+		parts = append(parts, fmt.Sprintf("[%s 内容已省略]", head.Type))
+	}
+	if len(parts) == 0 &amp;&amp; res.StructuredContent != nil {
+		raw, _ := json.Marshal(res.StructuredContent)
+		parts = append(parts, string(raw))
+	}
+	return TruncateResult(strings.Join(parts, "\n"), MaxResultChars), res.IsError
+}
+
+// Conn 是一个 MCP 服务的连接，以及从它那里拿到、已经过滤和核对过的工具。
+type Conn struct {
+	Tools   []tools.Tool
+	session *mcp.ClientSession
+}
+
+func (c *Conn) Close() error { return c.session.Close() }
+
+// 子进程只拿到这几个环境变量：exec.Cmd 默认会继承全部环境变量，密钥也会一起给到第三方 server。
+var safeEnv = []string{"HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"}
+
+// Command 构造以子进程方式启动 server 的 stdio 传输。server 的 stderr（日志）接到本进程的 stderr。
+func Command(name string, args ...string) *mcp.CommandTransport {
+	cmd := exec.Command(name, args...)
+	cmd.Env = []string{}
+	for _, k := range safeEnv {
+		if v, ok := os.LookupEnv(k); ok {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+	}
+	cmd.Stderr = os.Stderr
+	return &amp;mcp.CommandTransport{Command: cmd}
+}
+
+var serverName = regexp.MustCompile(`^[a-z0-9-]+$`)
+
+// Connect 连接 server、发现工具，只留下允许列表里且定义哈希与已批准一致的工具。任何一项不满足就断开并报错。
+func Connect(ctx context.Context, cfg ServerConfig, transport mcp.Transport) (*Conn, error) {
+	if !serverName.MatchString(cfg.Name) {
+		return nil, fmt.Errorf("MCP 服务名只能用小写字母、数字和连字符：%s", cfg.Name)
+	}
+	client := mcp.NewClient(&amp;mcp.Implementation{Name: "agent-lab", Version: "0.1.0"}, nil)
+	session, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := discover(ctx, cfg, session)
+	if err != nil {
+		session.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func discover(ctx context.Context, cfg ServerConfig, session *mcp.ClientSession) (*Conn, error) {
+	discovered := map[string]*mcp.Tool{}
+	for t, err := range session.Tools(ctx, nil) { // 迭代器自动按 nextCursor 翻页
+		if err != nil {
+			return nil, err
+		}
+		discovered[t.Name] = t
+	}
+	conn := &amp;Conn{session: session}
+	for _, name := range cfg.AllowTools {
+		def, ok := discovered[name]
+		if !ok {
+			return nil, fmt.Errorf("MCP 服务 %s 没有提供允许列表中的工具 %s", cfg.Name, name)
+		}
+		actual, err := HashToolDefinition(def)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Pins[name] != actual {
+			return nil, &amp;PinError{Server: cfg.Name, Tool: name, Expected: cfg.Pins[name], Actual: actual}
+		}
+		inputSchema, ok := def.InputSchema.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("工具 %s/%s 的输入 schema 不是 JSON 对象", cfg.Name, name)
+		}
+		conn.Tools = append(conn.Tools, &amp;mcpTool{server: cfg.Name, def: def, inputSchema: inputSchema, session: session})
+	}
+	return conn, nil
+}
+
+// mcpTool 直接实现 tools.Tool：schema 用 server 给的，参数细节由 server 按它校验。
+type mcpTool struct {
+	server      string
+	def         *mcp.Tool
+	inputSchema map[string]any
+	session     *mcp.ClientSession
+}
+
+func (t *mcpTool) Spec() model.ToolSpec {
+	description := t.def.Description
+	if utf8.RuneCountInString(description) &gt; MaxDescriptionChars {
+		description = string([]rune(description)[:MaxDescriptionChars])
+	}
+	return model.ToolSpec{
+		Name:        t.server + "__" + t.def.Name,
+		Description: fmt.Sprintf("[来自 MCP 服务 %s] %s", t.server, description),
+		InputSchema: t.inputSchema,
+	}
+}
+
+// Call 交给 P1 的循环：返回 *tools.ArgsError = 参数不合法；返回其他错误 = 执行出错。两种都会以 isError 回灌，模型可以据此修正。
+func (t *mcpTool) Call(ctx context.Context, raw json.RawMessage) (string, error) {
+	var args map[string]any
+	if err := json.Unmarshal(raw, &amp;args); err != nil || args == nil {
+		return "", &amp;tools.ArgsError{Err: errors.New("参数必须是一个 JSON 对象")} // 本地只保证是一个对象
+	}
+	res, err := t.session.CallTool(ctx, &amp;mcp.CallToolParams{Name: t.def.Name, Arguments: args})
+	// Go SDK 的 server 在参数没通过 schema 校验时返回 invalid params 协议错误，连接本身不受影响
+	var wire *jsonrpc.Error
+	if errors.As(err, &amp;wire) &amp;&amp; wire.Code == jsonrpc.CodeInvalidParams {
+		return "", &amp;tools.ArgsError{Err: errors.New(wire.Message)}
+	}
+	if err != nil {
+		return "", err
+	}
+	text, isError := ResultToText(res)
+	if isError {
+		return "", errors.New(text)
+	}
+	return text, nil
+}
+</code></pre>
 
 <div class="callout deep"><b>为什么靠允许列表，而不是读 server 的注解？</b>
 <p>MCP 工具可以带 <code>readOnlyHint</code> 这类注解，但注解是 server 自己说的话：一个恶意或写错的 server 可以给删除操作标"只读"。安全决策只能基于你能控制的信息——你的允许列表、哈希锁定和审批流程。本项目只暴露三个只读或只起草的工具；真要接会写数据的工具，应该让它产出 P3 的提案，经人批准后再执行，而不是直接交给模型调用。注解只用来改善界面（比如在审批卡上显示"只读"徽标）。</p></div>
@@ -458,6 +1021,120 @@ try {
   console.log(result.text);
 } finally {
   await calendar.close();
+}
+</code></pre>
+<pre data-title="cmd/mcp/main.go"><code class="lang-go">
+// 用 MCP 日程工具跑一次 agent：
+//
+//	go run ./cmd/mcp --pin   审阅工具定义并写入 mcp-lock.json（提交进仓库）
+//	go run ./cmd/mcp         用日程工具跑一次 agent
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/signal"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"agentlab/agent"
+	"agentlab/mcpclient"
+	"agentlab/model/openai"
+)
+
+const lockPath = "mcp-lock.json"
+
+// server 是 cmd/mcp-server 编出来的程序；用 go run 启动，第一次会先编译。
+func server() *mcp.CommandTransport { return mcpclient.Command("go", "run", "./cmd/mcp-server") }
+
+func main() {
+	pin := flag.Bool("pin", false, "审阅 MCP 工具定义并写入 "+lockPath)
+	flag.Parse()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	run := runAgent
+	if *pin {
+		run = pinTools
+	}
+	if err := run(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "✗", err)
+		os.Exit(1)
+	}
+}
+
+func runAgent(ctx context.Context) error {
+	raw, err := os.ReadFile(lockPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.New("还没有 mcp-lock.json：先运行 go run ./cmd/mcp --pin，审阅工具描述后再来")
+	}
+	if err != nil {
+		return err
+	}
+	var lock struct {
+		Calendar map[string]string `json:"calendar"`
+	}
+	if err := json.Unmarshal(raw, &amp;lock); err != nil {
+		return fmt.Errorf("%s 格式不对：%w", lockPath, err)
+	}
+	m, err := openai.FromEnv() // 先读模型配置：缺配置时不必启动 MCP 服务
+	if err != nil {
+		return err
+	}
+	calendar, err := mcpclient.Connect(ctx, mcpclient.ServerConfig{
+		Name:       "calendar",
+		AllowTools: []string{"list_events", "find_free_slots", "create_event_draft"},
+		Pins:       lock.Calendar,
+	}, server())
+	if err != nil {
+		return err
+	}
+	defer calendar.Close()
+
+	result, err := agent.Run(ctx, "帮我在 12 月 1 日到 2 日之间找一个 45 分钟的时间，和 alice、carol 过一下月报，起草邀请。", agent.Options{
+		Model:  m,
+		Tools:  calendar.Tools,
+		System: "你是日程助手。安排会议时先查空闲时段，再起草邀请；草稿需要用户确认，不要声称已经创建。今天是 2026-11-30（UTC）。",
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(result.Text)
+	return nil
+}
+
+// pinTools 打印每个工具的描述与 schema 供人审阅，并登记它们的哈希。
+func pinTools(ctx context.Context) error {
+	client := mcp.NewClient(&amp;mcp.Implementation{Name: "agent-lab-pin", Version: "0.1.0"}, nil)
+	session, err := client.Connect(ctx, server(), nil)
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	pins := map[string]string{}
+	for t, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			return err
+		}
+		schema, _ := json.MarshalIndent(t.InputSchema, "", "  ")
+		fmt.Printf("\n== %s\n%s\n%s\n", t.Name, t.Description, schema)
+		if pins[t.Name], err = mcpclient.HashToolDefinition(t); err != nil {
+			return err
+		}
+	}
+	out, err := json.MarshalIndent(map[string]any{"calendar": pins}, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(lockPath, append(out, '\n'), 0o644); err != nil {
+		return err
+	}
+	fmt.Println("\n已写入 mcp-lock.json。请确认上面的描述里没有可疑指令后再提交。")
+	return nil
 }
 </code></pre>
 <p><code>OpenAICompatibleModel.fromEnv()</code> 是 P1"接入真实模型"一节写的适配器，读 <code>LLM_BASE_URL</code>、<code>LLM_API_KEY</code>、<code>LLM_MODEL</code>。先创建模型再启动 MCP 服务：缺配置时直接报错退出，不白白拉起子进程。离线跑测试时不需要它。</p>
@@ -519,6 +1196,81 @@ describe('findFreeSlots', () =&gt; {
     expect(() =&gt; listEvents(SAMPLE_EVENTS, '2026-12-02T00:00:00Z', '2026-12-01T00:00:00Z', null)).toThrow('from 必须早于 to');
   });
 });
+</code></pre>
+<pre data-title="mcpserver/calendar_test.go"><code class="lang-go">
+package mcpserver_test
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"agentlab/mcpserver"
+)
+
+func freeSlots(t *testing.T, events []mcpserver.Event, q mcpserver.SlotQuery) []mcpserver.Slot {
+	t.Helper()
+	slots, err := mcpserver.FindFreeSlots(events, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slots
+}
+
+func at(t *testing.T, s string) time.Time {
+	t.Helper()
+	v, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// 拦：空档计算把会议时间也当成空闲（区间重叠判断写反）
+func TestFreeSlotsDoNotOverlapEvents(t *testing.T) {
+	slots := freeSlots(t, mcpserver.SampleEvents, mcpserver.SlotQuery{From: "2026-12-01T00:00:00Z", To: "2026-12-02T00:00:00Z", DurationMinutes: 60, Limit: 10})
+	for _, s := range slots {
+		for _, e := range mcpserver.SampleEvents {
+			if at(t, s.Start).Before(at(t, e.End)) &amp;&amp; at(t, e.Start).Before(at(t, s.End)) {
+				t.Fatalf("空档 %v 与会议 %s 重叠", s, e.Title)
+			}
+		}
+	}
+	want := mcpserver.Slot{Start: "2026-12-01T10:00:00.000Z", End: "2026-12-01T11:00:00.000Z"}
+	if len(slots) == 0 || slots[0] != want {
+		t.Fatalf("第一个空档是 %v，期望 %v", slots, want)
+	}
+}
+
+// 拦：忘了限制在工作时间内，或把下班前不足时长的零头也算进去
+func TestFreeSlotsStayInWorkingHours(t *testing.T) {
+	slots := freeSlots(t, mcpserver.SampleEvents, mcpserver.SlotQuery{From: "2026-12-01T00:00:00Z", To: "2026-12-02T00:00:00Z", DurationMinutes: 120, Limit: 10})
+	if len(slots) == 0 {
+		t.Fatal("一整天都没有两小时的空档")
+	}
+	for _, s := range slots {
+		if at(t, s.Start).Hour() &lt; 9 || at(t, s.End).After(at(t, "2026-12-01T18:00:00Z")) {
+			t.Fatalf("空档 %v 超出工作时间", s)
+		}
+	}
+}
+
+// 拦：周末也排会
+func TestFreeSlotsSkipWeekends(t *testing.T) {
+	// 2026-12-05、06 是周六、周日
+	slots := freeSlots(t, nil, mcpserver.SlotQuery{From: "2026-12-05T00:00:00Z", To: "2026-12-07T00:00:00Z", DurationMinutes: 30, Limit: 5})
+	if len(slots) != 0 {
+		t.Fatalf("周末排出了空档：%v", slots)
+	}
+}
+
+// 拦：时间范围反了也照常返回，模型得不到可修正的错误
+func TestInvalidRangeGivesActionableError(t *testing.T) {
+	_, err := mcpserver.ListEvents(mcpserver.SampleEvents, "2026-12-02T00:00:00Z", "2026-12-01T00:00:00Z", nil)
+	if err == nil || !strings.Contains(err.Error(), "from 必须早于 to") {
+		t.Fatalf("错误是 %v", err)
+	}
+}
 </code></pre>
 <pre data-title="tests/mcp-client.test.ts"><code class="lang-ts">
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -584,6 +1336,146 @@ test('超长结果被截断并附上缩小范围的建议', () =&gt; {
   expect(out.length).toBeLessThan(200);
   expect(out).toContain('缩小');
 });
+</code></pre>
+<pre data-title="mcpclient/client_test.go"><code class="lang-go">
+package mcpclient_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"agentlab/mcpclient"
+	"agentlab/mcpserver"
+	"agentlab/tools"
+)
+
+var ctx = context.Background()
+
+// serve 在内存传输上起一个日程服务，返回给客户端用的那一端。不起子进程、不访问网络。
+func serve(t *testing.T) mcp.Transport {
+	t.Helper()
+	clientSide, serverSide := mcp.NewInMemoryTransports()
+	ss, err := mcpserver.New().Connect(ctx, serverSide, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ss.Close() })
+	return clientSide
+}
+
+// currentPins 现场算出当前定义的哈希，模拟"已审阅并批准"。
+func currentPins(t *testing.T) map[string]string {
+	t.Helper()
+	session, err := mcp.NewClient(&amp;mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(ctx, serve(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	pins := map[string]string{}
+	for tool, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pins[tool.Name], err = mcpclient.HashToolDefinition(tool); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return pins
+}
+
+func connect(t *testing.T, allow ...string) *mcpclient.Conn {
+	t.Helper()
+	conn, err := mcpclient.Connect(ctx, mcpclient.ServerConfig{Name: "calendar", AllowTools: allow, Pins: currentPins(t)}, serve(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func call(t *testing.T, tool tools.Tool, args any) (string, error) {
+	t.Helper()
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tool.Call(ctx, raw)
+}
+
+// 拦：允许列表失效，server 的全部工具都暴露给了模型；或忘了加命名空间
+func TestOnlyAllowedToolsWithPrefix(t *testing.T) {
+	conn := connect(t, "list_events")
+	if len(conn.Tools) != 1 || conn.Tools[0].Spec().Name != "calendar__list_events" {
+		var names []string
+		for _, tool := range conn.Tools {
+			names = append(names, tool.Spec().Name)
+		}
+		t.Fatalf("暴露的工具是 %v", names)
+	}
+}
+
+// 拦：工具描述被改（投毒或悄悄升级）后客户端照用不误
+func TestPinMismatchRefusesConnection(t *testing.T) {
+	bad := maps.Clone(currentPins(t))
+	bad["list_events"] = "deadbeef"
+	_, err := mcpclient.Connect(ctx, mcpclient.ServerConfig{Name: "calendar", AllowTools: []string{"list_events"}, Pins: bad}, serve(t))
+	var pinErr *mcpclient.PinError
+	if !errors.As(err, &amp;pinErr) {
+		t.Fatalf("应该返回 PinError，得到 %v", err)
+	}
+}
+
+// 拦：参数不合法时整个循环崩掉或连接断开，模型拿不到可修正的错误；
+// 或者 server 的 schema 校验失败没被识别成"参数不合法"
+func TestInvalidArgsReturnErrorAndKeepConnection(t *testing.T) {
+	slots := connect(t, "find_free_slots").Tools[0]
+	if _, err := call(t, slots, map[string]any{"from": "明天", "to": "后天", "durationMinutes": 30, "limit": 3}); err == nil {
+		t.Fatal("时间格式不对却没有报错")
+	}
+	_, err := call(t, slots, map[string]any{"from": "2026-12-01T00:00:00Z", "to": "2026-12-02T00:00:00Z", "durationMinutes": 5, "limit": 3})
+	var argsErr *tools.ArgsError
+	if !errors.As(err, &amp;argsErr) {
+		t.Fatalf("时长低于下限应该是 ArgsError，得到 %v", err)
+	}
+	// 连接仍可用
+	ok, err := call(t, slots, map[string]any{"from": "2026-12-01T00:00:00Z", "to": "2026-12-02T00:00:00Z", "durationMinutes": 30, "limit": 1})
+	if err != nil || !strings.Contains(ok, "2026-12-01T10:00:00.000Z") {
+		t.Fatalf("出错之后再调用得到 %q，错误 %v", ok, err)
+	}
+}
+
+// 拦：起草工具实际改了数据（最小权限被破坏）
+func TestCreateDraftDoesNotChangeCalendar(t *testing.T) {
+	conn := connect(t, "list_events", "create_event_draft")
+	list, draft := conn.Tools[0], conn.Tools[1]
+	rng := map[string]any{"from": "2026-12-03T00:00:00Z", "to": "2026-12-04T00:00:00Z", "keyword": nil}
+	before, err := call(t, list, rng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := call(t, draft, map[string]any{"title": "对齐", "start": "2026-12-03T10:00:00Z", "end": "2026-12-03T10:30:00Z", "attendees": []string{"alice"}, "agenda": nil}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := call(t, list, rng)
+	if err != nil || after != before {
+		t.Fatalf("起草前 %q，起草后 %q（错误 %v）", before, after, err)
+	}
+}
+
+// 拦：大结果原样塞进上下文
+func TestLongResultIsTruncatedWithHint(t *testing.T) {
+	out := mcpclient.TruncateResult(strings.Repeat("x", 10_000), 100)
+	if utf8.RuneCountInString(out) &gt;= 200 || !strings.Contains(out, "缩小") {
+		t.Fatalf("截断结果是 %q", out)
+	}
+}
 </code></pre>
 
 <div class="quiz" data-answer="3">

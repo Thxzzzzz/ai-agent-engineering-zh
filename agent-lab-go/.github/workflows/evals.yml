@@ -1,0 +1,23 @@
+# GitHub 只执行仓库根目录下 .github/workflows 里的工作流。agent-lab-go 在课程仓库里是子目录，
+# 这份文件不会被执行；把 agent-lab-go 单独作为一个仓库（或复制到你自己项目的仓库根）时才生效。
+name: evals
+on:
+  pull_request:
+    paths: ['**.go', 'go.mod', 'go.sum', 'prompts/**', 'evals/**']   # 只在可能影响行为的改动上跑，省钱
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go run ./cmd/evals --suite regression --k 3 --min-pass 0.98
+        env:
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: eval-report, path: evals/results/ }

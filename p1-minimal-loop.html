@@ -477,7 +477,12 @@ func (e *ArgsError) Unwrap() error { return e.Err }
 
 // New 定义一个工具：参数类型 A 推导出 JSON Schema，一份定义两种用途——发给模型看，执行前校验模型给的参数。
 func New[A any](name, description string, run func(ctx context.Context, args A) (string, error)) Tool {
-	return &amp;typed[A]{name: name, description: description, schema: schema.For[A](nil), run: run}
+	return NewWithSchema(name, description, schema.For[A](nil), run)
+}
+
+// NewWithSchema 同 New，但用调用方给的 schema：Go 类型表达不了的约束（长度、取值范围）先用 schema.For 的 edit 补上。
+func NewWithSchema[A any](name, description string, s *schema.Schema[A], run func(ctx context.Context, args A) (string, error)) Tool {
+	return &amp;typed[A]{name: name, description: description, schema: s, run: run}
 }
 
 type typed[A any] struct {

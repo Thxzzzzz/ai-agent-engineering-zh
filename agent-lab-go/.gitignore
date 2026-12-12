@@ -3,6 +3,8 @@
 *.db-shm
 *.db-wal
 sent.jsonl
+evals/results/
+traces/
 
 # 密钥
 .env
