@@ -83,34 +83,53 @@
     const themeBtn = Course.el('button', { class: 'btn small', type: 'button', text: '切换明暗', onclick: toggleTheme });
     sidebar.append(Course.el('div', { class: 'sidebar-tools' }, [themeBtn]));
 
+    // 窄屏顶栏：课程目录、当前页标题、本页目录，底边是阅读进度
+    const current = flat().find((i) => i.id === pageId);
+    const tocBtn = Course.el('button', {
+      class: 'btn small toc-btn',
+      type: 'button',
+      text: '本页 ▾',
+      'aria-label': '打开本页目录',
+      onclick: (e) => {
+        e.stopPropagation();
+        document.body.classList.remove('nav-open');
+        document.body.classList.toggle('toc-open');
+      },
+    });
+    const readBar = Course.el('i');
     const topbar = Course.el('div', { class: 'topbar' }, [
       Course.el('button', {
-        class: 'btn small',
+        class: 'btn small nav-btn',
         type: 'button',
         text: '☰ 目录',
         'aria-label': '打开课程目录',
         onclick: (e) => {
           e.stopPropagation();
+          document.body.classList.remove('toc-open');
           document.body.classList.toggle('nav-open');
         },
       }),
-      Course.el('b', { text: window.COURSE.title }),
+      Course.el('b', { text: current ? current.short || current.title : window.COURSE.title }),
+      tocBtn,
+      Course.el('span', { class: 'read-progress', 'aria-hidden': 'true' }, [readBar]),
     ]);
-    document.addEventListener('click', (e) => {
-      if (document.body.classList.contains('nav-open') && !sidebar.contains(e.target)) {
-        document.body.classList.remove('nav-open');
-      }
-    });
-
+    const closePanels = () => document.body.classList.remove('nav-open', 'toc-open');
     const toc = Course.el('nav', { class: 'toc', 'aria-label': '本页目录' });
+    document.addEventListener('click', (e) => {
+      if (!sidebar.contains(e.target) && !toc.contains(e.target)) closePanels();
+    });
+    toc.addEventListener('click', (e) => e.target.closest('a') && document.body.classList.remove('toc-open'));
+    addEventListener('keydown', (e) => e.key === 'Escape' && closePanels());
+
     const main = Course.el('main', { class: 'main' });
     const right = Course.el('div', {}, [topbar, main]);
-    const layout = Course.el('div', { class: 'layout' }, [sidebar, right]);
+    const layout = Course.el('div', { class: 'layout' }, [sidebar, right, Course.el('div', { class: 'scrim', 'aria-hidden': 'true' })]);
     article.replaceWith(layout);
     main.append(article, toc);
 
     if (pageId && pageId !== 'index') article.append(buildChapterEnd(pageId));
-    buildToc(article, toc);
+    if (!buildToc(article, toc)) tocBtn.remove();
+    trackScroll(readBar);
     updateProgress();
     const active = sidebar.querySelector('a.active');
     // 只滚动侧边栏自身，scrollIntoView 会连带滚动整页
@@ -175,7 +194,7 @@
     const heads = [...article.querySelectorAll('h2')].filter((h) => !h.closest('.chapter-end'));
     if (heads.length < 2) {
       toc.remove();
-      return;
+      return false;
     }
     toc.append(Course.el('b', { text: '本页目录' }));
     const links = heads.map((h, i) => {
@@ -193,6 +212,30 @@
     };
     addEventListener('scroll', spy, { passive: true });
     spy();
+    return true;
+  }
+
+  // 阅读进度条；向下读时收起窄屏顶栏，往回滚再出现
+  function trackScroll(bar) {
+    let lastY = scrollY;
+    const onScroll = () => {
+      const y = scrollY;
+      const max = document.documentElement.scrollHeight - innerHeight;
+      bar.style.width = (max > 0 ? Math.min(100, (y / max) * 100) : 0) + '%';
+      const body = document.body;
+      if (body.classList.contains('nav-open') || body.classList.contains('toc-open')) return;
+      // 方向判定按累计位移，慢慢滑也能触发
+      if (y < 160) body.classList.remove('bar-hidden');
+      if (y > lastY + 8) {
+        if (y > 160) body.classList.add('bar-hidden');
+        lastY = y;
+      } else if (y < lastY - 8) {
+        body.classList.remove('bar-hidden');
+        lastY = y;
+      }
+    };
+    addEventListener('scroll', onScroll, { passive: true });
+    onScroll();
   }
 
   // ---------- 代码高亮（够用即可的单遍词法着色，不依赖外部库） ----------
@@ -279,6 +322,7 @@
       const next = Course.el('button', { class: 'btn small primary', type: 'button', text: '下一步 →' });
       const play = Course.el('button', { class: 'btn small', type: 'button', text: '▶ 自动播放' });
       const reset = Course.el('button', { class: 'btn small', type: 'button', text: '↺ 重来' });
+      const scroller = fig.querySelector('.diagram');
       let i = 0;
       let timer = null;
 
@@ -297,6 +341,7 @@
           n.classList.toggle('hl', lit);
           n.classList.toggle('k-dim', fig.hasAttribute('data-dim') && shown && hl.size > 0 && !lit);
         }
+        follow(scroller, nodes.filter((n) => n.classList.contains('hl')));
         caption.innerHTML = `<b class="step-no">${i + 1}/${steps.length}</b>${steps[i].innerHTML}`;
         [...dots.children].forEach((d, j) => d.classList.toggle('on', j === i));
         prev.disabled = i === 0;
@@ -330,6 +375,28 @@
       fig.animGo = go;
       render();
       fig.classList.add('anim-init'); // 首帧状态就绪后再显示，避免加载时先闪出全部元素
+    });
+  }
+
+  // 窄屏上图比容器宽时，把当前高亮的元素横向滚到可视区中间
+  function follow(scroller, lit) {
+    if (!scroller || !lit.length || scroller.scrollWidth <= scroller.clientWidth + 4) return;
+    const box = scroller.getBoundingClientRect();
+    const rects = lit.map((n) => n.getBoundingClientRect());
+    const center = (Math.min(...rects.map((r) => r.left)) + Math.max(...rects.map((r) => r.right))) / 2;
+    scroller.scrollTo({ left: scroller.scrollLeft + center - box.left - scroller.clientWidth / 2, behavior: 'smooth' });
+  }
+
+  // ---------- 窄屏看图 ----------
+  // 手机上 SVG 保持可读的最小宽度、在 .diagram 里横向滑动；工具条可切换成缩小看全图
+  function setupDiagrams() {
+    document.querySelectorAll('.diagram').forEach((d) => {
+      if (!d.querySelector('svg')) return;
+      const toggle = Course.el('button', { class: 'btn small', type: 'button', text: '缩小看全图' });
+      toggle.addEventListener('click', () => {
+        toggle.textContent = d.classList.toggle('fit') ? '放大看细节' : '缩小看全图';
+      });
+      d.after(Course.el('div', { class: 'diagram-tools' }, [Course.el('span', { text: '← 左右滑动看图 →' }), toggle]));
     });
   }
 
@@ -432,6 +499,7 @@
     wrapTables();
     setupCode();
     setupAnims();
+    setupDiagrams();
     setupTabs();
     setupQuizzes();
     setupChecklists();
