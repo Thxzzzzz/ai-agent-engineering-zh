@@ -187,7 +187,7 @@
 <tr><td>权限与沙箱</td><td><code>--allowedTools</code>、<code>--permission-mode</code></td><td>默认只读沙箱；<code>--sandbox workspace-write</code> 允许写工作区（旧的 <code>--full-auto</code> 已移除）</td></tr>
 <tr><td>费用</td><td>JSON 输出里带 <code>total_cost_usd</code></td><td>见事件流中的用量</td></tr>
 </table>
-<p>官方还建议脚本调用 Claude Code 时加 <code>--bare</code>，并说明它将来会成为 <code>-p</code> 的默认行为。下面是一个用 Bun 启动编码 agent、拿回结构化结果的写法（参数细节以各自 <code>--help</code> 和官方文档为准）：</p>
+<p>官方还建议脚本调用 Claude Code 时加 <code>--bare</code>，并说明它将来会成为 <code>-p</code> 的默认行为。下面是一个用 <span data-lang="ts">Bun</span><span data-lang="go">Go 的 <code>os/exec</code></span> 启动编码 agent、拿回结构化结果的写法（参数细节以各自 <code>--help</code> 和官方文档为准）：</p>
 
 <pre data-title="run-coding-agent.ts"><code class="lang-ts">
 // 让编码 agent 在指定 worktree 里工作，并要求它用固定结构汇报结果
@@ -407,6 +407,7 @@ func main() {
 	os.Exit(0) // 退出码 0 + decision JSON 才是阻断；exit 1 什么也拦不住
 }
 </code></pre>
+<div data-lang="ts">
 <pre data-title=".claude/settings.json"><code class="lang-json">
 {
   "hooks": {
@@ -416,6 +417,19 @@ func main() {
   }
 }
 </code></pre>
+</div>
+<div data-lang="go">
+<p>先用 <code>go build -o /path/to/stop-guard stop-guard.go</code> 编译成可执行文件，hook 直接运行它，不必每次停下都 <code>go run</code> 现编译一遍：</p>
+<pre data-title=".claude/settings.json"><code class="lang-json">
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "/path/to/stop-guard" }] }
+    ]
+  }
+}
+</code></pre>
+</div>
 
 <div class="callout danger"><b>三个最常见的 hook 陷阱</b>
 <ul>

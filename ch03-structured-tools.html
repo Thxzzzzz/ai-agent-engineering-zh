@@ -66,7 +66,8 @@
 <div class="callout tip"><b>可移植的写法：取交集</b>
 <p>如果你的系统要能在多家模型之间切换，就按最严格的交集来设计 schema：<strong>所有字段必填、每个对象 additionalProperties:false、可选语义一律用"类型或 null"、不用递归、不用 oneOf/allOf、不依赖 minLength/maximum 这类约束</strong>（这些约束改到你自己的校验代码里做）。这样一份 schema 走遍各家的 strict 模式。</p></div>
 
-<p>用 Zod 4 写 schema，再用 <code>z.toJSONSchema()</code> 转成 JSON Schema 发给模型，类型和运行时校验都从同一处来。Zod 4 的 <code>z.object()</code> 在转换时默认带 <code>additionalProperties: false</code>，<code>.nullable()</code> 转出来是 <code>["string", "null"]</code>，正好符合上面的交集：</p>
+<p data-lang="ts">用 Zod 4 写 schema，再用 <code>z.toJSONSchema()</code> 转成 JSON Schema 发给模型，类型和运行时校验都从同一处来。Zod 4 的 <code>z.object()</code> 在转换时默认带 <code>additionalProperties: false</code>，<code>.nullable()</code> 转出来是 <code>["string", "null"]</code>，正好符合上面的交集：</p>
+<p data-lang="go">用 Go struct 定义输出类型，再用 <code>github.com/google/jsonschema-go</code> 的 <code>jsonschema.For[T]()</code> 从它推导出 JSON Schema 发给模型，类型和 schema 都从同一处来。推导时没有 <code>omitempty</code> 的字段都是必填，对象默认带 <code>additionalProperties: false</code>，指针字段转出来是 <code>["null", "string"]</code>，正好符合上面的交集。Go 没有枚举类型，枚举取值和日期格式这类检查写在类型的 <code>Validate()</code> 方法里：</p>
 
 <pre data-title="schemas/triage.ts：邮件分诊的输出 schema"><code class="lang-ts">
 import * as z from 'zod';
@@ -154,13 +155,13 @@ func (t Triage) Validate() error {
 </code></pre>
 
 <div class="callout warn"><b>"全部必填"会不会让模型乱填？</b>
-<p>会，如果你不给它一个合法的"没有"。<code>owner</code> 设成必填的 string，邮件里没提负责人时模型就会编一个名字。设成 <code>string | null</code> 并在描述里写明"没说时为 null"，模型就有了诚实表达"不知道"的出口。这也是为什么评测里建议给 LLM 判官一个"Unknown"选项（第 13 章）。</p></div>
+<p>会，如果你不给它一个合法的"没有"。<code>owner</code> 设成必填的 string，邮件里没提负责人时模型就会编一个名字。设成 <span data-lang="ts"><code>string | null</code></span><span data-lang="go">指针 <code>*string</code>（JSON 里的 null 解码成 nil）</span>并在描述里写明"没说时为 null"，模型就有了诚实表达"不知道"的出口。这也是为什么评测里建议给 LLM 判官一个"Unknown"选项（第 13 章）。</p></div>
 
 <h2>4 · 可移植的模式：单一工具 + 校验 + 错误回灌</h2>
 <p>各家的 response format 参数写法不同、支持的 schema 子集不同、"强制调用某个工具"（tool choice）的语义也不完全一致。一个在实践中跨厂商行为最稳定的做法是：</p>
 <ol>
   <li>把输出 schema 包装成<strong>唯一</strong>的工具 <code>emit_result</code>（开启 strict），系统提示末尾写明"必须且只能通过调用该工具提交结果"。</li>
-  <li>收到响应后找到 <code>emit_result</code> 的调用，用 Zod 校验参数（含语义校验）。</li>
+  <li>收到响应后找到 <code>emit_result</code> 的调用，<span data-lang="ts">用 Zod 校验参数</span><span data-lang="go">严格解码参数（拒绝多余字段）再调用 <code>Validate()</code></span>（含语义校验）。</li>
   <li>没调用工具：追加一条用户消息要求调用。参数不合法：追加一条 <code>isError</code> 的工具结果，<strong>把具体的校验错误告诉模型</strong>，让它修正。</li>
   <li>重试到上限仍失败就抛错，把这次的 trace 留作评测用例。</li>
 </ol>
@@ -171,11 +172,11 @@ func (t Triage) Validate() error {
 <svg viewBox="0 0 760 430" width="760" role="img" aria-label="结构化输出的一次往返：校验失败、错误回灌、修正通过">
   <rect class="box m" x="40" y="14" width="150" height="40" rx="8"/><text class="tb" x="115" y="39" text-anchor="middle">你的程序</text>
   <rect class="box a" x="305" y="14" width="150" height="40" rx="8"/><text class="tb" x="380" y="39" text-anchor="middle">模型 API</text>
-  <rect class="box v" x="570" y="14" width="150" height="40" rx="8"/><text class="tb" x="645" y="39" text-anchor="middle">Zod 校验</text>
+  <rect class="box v" x="570" y="14" width="150" height="40" rx="8"/><text class="tb" x="645" y="39" text-anchor="middle" data-lang="ts">Zod 校验</text><text class="tb" x="645" y="39" text-anchor="middle" data-lang="go">解码 + Validate</text>
   <path class="line dash" d="M115 54 V420"/><path class="line dash" d="M380 54 V420"/><path class="line dash" d="M645 54 V420"/>
   <g data-k="s1"><path class="line a" d="M115 85 H378" marker-end="url(#arr-a)"/><text class="ts" x="246" y="78" text-anchor="middle">messages + tools: [emit_result]（strict）</text></g>
   <g data-k="s2"><path class="line a" d="M380 125 H117" marker-end="url(#arr-a)"/><text class="ts" x="246" y="118" text-anchor="middle">tool_call emit_result {urgency: "High", …}</text></g>
-  <g data-k="s3"><path class="line" d="M115 160 H643" marker-end="url(#arr)"/><text class="ts" x="380" y="153" text-anchor="middle">Triage.safeParse(args)</text></g>
+  <g data-k="s3"><path class="line" d="M115 160 H643" marker-end="url(#arr)"/><text class="ts" x="380" y="153" text-anchor="middle" data-lang="ts">Triage.safeParse(args)</text><text class="ts" x="380" y="153" text-anchor="middle" data-lang="go">decodeStrict[Triage](args)</text></g>
   <g data-k="s4"><path class="line r" d="M645 195 H117" marker-end="url(#arr-r)"/><text class="ts" x="380" y="188" text-anchor="middle">✗ urgency：应为 "low" | "normal" | "high"</text></g>
   <g data-k="s5"><path class="line b" d="M115 240 H378" marker-end="url(#arr-b)"/><text class="ts" x="246" y="226" text-anchor="middle">追加 assistant(tool_call) + tool_result</text><text class="ts" x="246" y="258" text-anchor="middle">isError: true，内容是具体的校验错误</text></g>
   <g data-k="s6"><path class="line a" d="M380 295 H117" marker-end="url(#arr-a)"/><text class="ts" x="246" y="288" text-anchor="middle">tool_call emit_result {urgency: "high", …}</text></g>
@@ -184,9 +185,9 @@ func (t Triage) Validate() error {
 </svg>
 </div>
 <ol class="anim-steps">
-  <li data-show="s1" data-hl="s1">程序发出请求：消息列表 + 唯一的工具 <code>emit_result</code>，参数 schema 由 <code>z.toJSONSchema(Triage)</code> 生成。系统提示末尾要求"必须且只能通过调用该工具提交结果"。</li>
+  <li data-show="s1" data-hl="s1">程序发出请求：消息列表 + 唯一的工具 <code>emit_result</code>，参数 schema 由 <span data-lang="ts"><code>z.toJSONSchema(Triage)</code></span><span data-lang="go"><code>jsonschema.For[Triage]()</code></span> 生成。系统提示末尾要求"必须且只能通过调用该工具提交结果"。</li>
   <li data-show="s2" data-hl="s2">模型返回一次工具调用。假设它把枚举值写成了首字母大写的 <code>"High"</code>——Anthropic 文档明确提醒枚举大小写不保证；非 strict 模式下各种偏差就更常见了。</li>
-  <li data-show="s3" data-hl="s3">程序<strong>不信任</strong>模型的输出，交给 Zod 做完整校验（包括 schema 表达不了的语义规则，比如日期格式、引用编号是否存在）。</li>
+  <li data-show="s3" data-hl="s3">程序<strong>不信任</strong>模型的输出，<span data-lang="ts">交给 Zod 做完整校验</span><span data-lang="go">严格解码后调用 <code>Validate()</code> 做完整校验</span>（包括 schema 表达不了的语义规则，比如日期格式、引用编号是否存在）。</li>
   <li data-show="s4" data-hl="s4">校验失败，拿到一条具体的、指向字段路径的错误信息。</li>
   <li data-show="s5" data-hl="s5">关键一步：把模型那次工具调用原样追加进历史，再追加一条 <code>isError: true</code> 的工具结果，内容就是这条错误信息。<strong>错误信息写给模型看</strong>，要说清哪个字段、错在哪、合法值是什么。</li>
   <li data-show="s6" data-hl="s6">模型看到自己的错误，修正后重新调用。大多数格式错误一次回灌就能修好。</li>
@@ -374,7 +375,8 @@ func toMap(s *jsonschema.Schema) (map[string]any, error) {
 <p>几个容易忽略的细节：</p>
 <ul>
   <li><strong>先追加 assistant 消息，再追加 tool_result</strong>：工具结果必须能对应到上一条 assistant 消息里的某个 tool call id，否则大多数 API 会直接报错。</li>
-  <li><strong>语义校验写进 schema</strong>：用 Zod 的 <code>.refine()</code> 或在 safeParse 之后再查一遍（"<code>evidence</code> 里的编号是否都在本批邮件里"），失败时走同样的回灌路径。</li>
+  <li data-lang="ts"><strong>语义校验写进 schema</strong>：用 Zod 的 <code>.refine()</code> 或在 safeParse 之后再查一遍（"<code>evidence</code> 里的编号是否都在本批邮件里"），失败时走同样的回灌路径。</li>
+  <li data-lang="go"><strong>语义校验和类型放在一起</strong>：写进输出类型的 <code>Validate()</code> 方法，或在它通过之后再查一遍（"<code>evidence</code> 里的编号是否都在本批邮件里"），失败时走同样的回灌路径。</li>
   <li><strong>可以有"修复"步骤，但要克制</strong>：如果某种偏差反复出现且意思毫无歧义（比如枚举大小写），可以在校验前做一次规范化。不要写成"什么都能宽松解析"——那会掩盖真正的问题。</li>
 </ul>
 

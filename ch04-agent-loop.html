@@ -164,9 +164,10 @@ type Model interface {
 }
 </code></pre>
 <ul>
-  <li><code>ToolCall.args</code> 是 <code>unknown</code>：模型给的东西在校验之前不可信，类型上就要逼你先校验。</li>
-  <li><code>tool</code> 消息靠 <code>toolCallId</code> 对应到某次调用；<code>isError</code> 告诉模型"这次没成功"。</li>
-  <li><code>stopReason</code> 区分四种结束：正常结束、要调用工具、被截断、拒答。后两种需要单独处理。</li>
+  <li><span data-lang="ts"><code>ToolCall.args</code> 是 <code>unknown</code></span><span data-lang="go"><code>ToolCall.Args</code> 是 <code>json.RawMessage</code>（原始 JSON）</span>：模型给的东西在校验之前不可信，类型上就要逼你先<span data-lang="go">解码、</span>校验。</li>
+  <li><code>tool</code> 消息靠 <span data-lang="ts"><code>toolCallId</code></span><span data-lang="go"><code>ToolCallID</code></span> 对应到某次调用；<span data-lang="ts"><code>isError</code></span><span data-lang="go"><code>IsError</code></span> 告诉模型"这次没成功"。</li>
+  <li><span data-lang="ts"><code>stopReason</code></span><span data-lang="go"><code>StopReason</code></span> 区分四种结束：正常结束、要调用工具、被截断、拒答。后两种需要单独处理。</li>
+  <li data-lang="go">取消与超时不放在请求参数里，而是作为第一个参数 <code>ctx context.Context</code> 传进 <code>Generate</code>，这是 Go 的惯例。</li>
 </ul>
 
 <h2>3 · loop 的控制流</h2>
@@ -214,7 +215,7 @@ type Model interface {
 </figure>
 
 <h2>4 · 完整实现</h2>
-<p>先定义工具的形状。和第 3 章一样用 Zod 描述参数，同时标注它<strong>有没有副作用</strong>：</p>
+<p>先定义工具的形状。和第 3 章一样<span data-lang="ts">用 Zod 描述参数</span><span data-lang="go">用参数结构体推导 schema、用它的 <code>Validate()</code> 补充校验</span>，同时标注它<strong>有没有副作用</strong>：</p>
 <pre data-title="agent/tool.ts"><code class="lang-ts">
 import * as z from 'zod';
 import type { ToolSpec } from './types';
@@ -760,16 +761,16 @@ func truncate(text string, max int) string {
   <li>一个调用失败不影响其他调用的结果回填。</li>
 </ul>
 <h3>超时与取消</h3>
-<p>每个工具都要有超时，否则一个卡死的外部请求会卡住整个 agent。用 <code>AbortSignal.timeout()</code> 与用户的取消信号合并（<code>AbortSignal.any()</code>），并把信号一路传给 <code>fetch</code> 等下游调用。区分两种中止：<strong>单个工具超时</strong>回灌给模型；<strong>用户取消</strong>立即终止整个任务。</p>
+<p>每个工具都要有超时，否则一个卡死的外部请求会卡住整个 agent。<span data-lang="ts">用 <code>AbortSignal.timeout()</code> 与用户的取消信号合并（<code>AbortSignal.any()</code>），并把信号一路传给 <code>fetch</code> 等下游调用。</span><span data-lang="go">用 <code>context.WithTimeout</code>（上面的代码用 <code>WithTimeoutCause</code>，能说清是超时）从用户的 ctx 派生出单个工具的 ctx：用户取消会自动传下去，超时只影响这一个工具。再把 ctx 一路传给 <code>http.NewRequestWithContext</code> 等下游调用。Go 无法从外部中断 goroutine，工具自己不看 ctx 就收不回来。</span>区分两种中止：<strong>单个工具超时</strong>回灌给模型；<strong>用户取消</strong>立即终止整个任务。</p>
 
 <h2>8 · 有副作用的工具：最危险的地方</h2>
 <p>设想这个时间线：模型调用 <code>mail_send</code> → 邮件成功发出 → 下一轮请求模型时 API 返回 500 → 你的代码捕获异常，<strong>从头重跑整个任务</strong>。结果：邮件发了两次。</p>
-<p>这就是 <code>RunResult.mutated</code> 和 <code>AgentError.mutated</code> 存在的原因：</p>
+<p>这就是 <span data-lang="ts"><code>RunResult.mutated</code> 和 <code>AgentError.mutated</code></span><span data-lang="go"><code>RunResult.Mutated</code> 和 <code>AgentError.Mutated</code></span> 存在的原因：</p>
 <ul>
   <li><strong>没执行过有副作用的工具</strong>：整个任务可以安全地重来，甚至换一个模型重来（第 2 章的回退）。</li>
   <li><strong>执行过</strong>：不能整轮重试，也不能换模型从头跑。应当从中断处恢复（保存了消息列表就能续上），或者把状态交给人决定。</li>
 </ul>
-<p>幂等键 <code>${runId}:${call.id}</code> 能在<strong>同一次运行</strong>里防止重复（比如工具内部的网络重试），但如果整个任务重跑，模型会生成新的调用 id，幂等键就变了。真正的保护需要把"要执行的动作"先持久化成一条记录（状态：待执行 → 执行中 → 已完成），用记录 id 作为幂等键——这是第 10 章和跟练项目 P3 的内容。</p>
+<p>幂等键 <span data-lang="ts"><code>${runId}:${call.id}</code></span><span data-lang="go"><code>opts.RunID + ":" + call.ID</code></span> 能在<strong>同一次运行</strong>里防止重复（比如工具内部的网络重试），但如果整个任务重跑，模型会生成新的调用 id，幂等键就变了。真正的保护需要把"要执行的动作"先持久化成一条记录（状态：待执行 → 执行中 → 已完成），用记录 id 作为幂等键——这是第 10 章和跟练项目 P3 的内容。</p>
 
 <div class="callout danger"><b>高风险动作不该由 loop 直接执行</b>
 <p>对于办公助理来说，"发邮件给客户"这类动作最好根本不在工具循环里直接执行：工具只负责<strong>生成一个待审批的提案</strong>（"建议发送以下邮件"），人批准后由独立的执行器带幂等键发出。OpenAI Agents SDK 的工具也提供 <code>needsApproval</code>，让 loop 在执行前暂停等待批准。第 8 章细讲。</p></div>
@@ -1103,7 +1104,7 @@ window.addEventListener('DOMContentLoaded', () => {
       user: '把下周三的项目周会挪到周四同一时间，并通知参会人',
       ticks: [
         { log: '第 1 轮：请求模型。模型一次发出两个<b>互不依赖的只读调用</b>。', add: [{ role: 'assistant', content: '先把两个相对日期解析成具体日期。', calls: [['a1', 'calendar_resolve_date', { text: '下周三' }], ['a2', 'calendar_resolve_date', { text: '下周四' }]] }] },
-        { log: '两个调用都是只读的，用 <code>Promise.all</code> <b>并行执行</b>，结果按调用顺序回填。', add: [{ role: 'tool', id: 'a1', content: '2026-12-02' }, { role: 'tool', id: 'a2', content: '2026-12-03' }] },
+        { log: '两个调用都是只读的，用 <span data-lang="ts"><code>Promise.all</code></span><span data-lang="go"><code>errgroup</code></span> <b>并行执行</b>，结果按调用顺序回填。', add: [{ role: 'tool', id: 'a1', content: '2026-12-02' }, { role: 'tool', id: 'a2', content: '2026-12-03' }] },
         { log: '第 2 轮：模型用解析出的日期查询会议。', add: [{ role: 'assistant', content: '', calls: [['a3', 'calendar_events_search', { start_date: '2026-12-02', end_date: '2026-12-02', keyword: '周会' }]] }] },
         { log: '校验通过，执行查询。', add: [{ role: 'tool', id: 'a3', content: '[{event_id: "e1", title: "项目周会", time: "10:00-11:00", attendees: 6}]' }] },
         { log: '第 3 轮：模型调用<b>有副作用</b>的改期工具。', add: [{ role: 'assistant', content: '', calls: [['a4', 'calendar_event_update', { event_id: 'e1', new_date: '2026-12-03' }, true]] }] },
@@ -1119,7 +1120,7 @@ window.addEventListener('DOMContentLoaded', () => {
       user: '下周三我有哪些会？',
       ticks: [
         { log: '第 1 轮：模型把自然语言日期直接塞进了参数，还用了一个不存在的字段名。', add: [{ role: 'assistant', content: '', calls: [['b1', 'calendar_events_search', { date: '下周三' }]] }] },
-        { log: '<b>Zod 校验失败</b>。loop 不抛异常，而是把具体错误作为 <code>isError</code> 的 tool 消息回灌。', add: [{ role: 'tool', id: 'b1', err: true, content: '参数不合法，请修正后重新调用：\n✖ 缺少必填字段 → 位置 start_date\n✖ 缺少必填字段 → 位置 end_date\n✖ 不允许的额外字段 → 位置 date\n提示：相对日期请先调用 calendar_resolve_date。' }] },
+        { log: '<b><span data-lang="ts">Zod 校验失败</span><span data-lang="go">参数校验失败</span></b>。loop 不抛异常，而是把具体错误作为 <code>isError</code> 的 tool 消息回灌。', add: [{ role: 'tool', id: 'b1', err: true, content: '参数不合法，请修正后重新调用：\n✖ 缺少必填字段 → 位置 start_date\n✖ 缺少必填字段 → 位置 end_date\n✖ 不允许的额外字段 → 位置 date\n提示：相对日期请先调用 calendar_resolve_date。' }] },
         { log: '第 2 轮：模型读到错误信息里的提示，先解析日期。', add: [{ role: 'assistant', content: '先把"下周三"转成具体日期。', calls: [['b2', 'calendar_resolve_date', { text: '下周三' }]] }] },
         { log: '执行成功。', add: [{ role: 'tool', id: 'b2', content: '2026-12-02' }] },
         { log: '第 3 轮：用正确的参数重新查询。', add: [{ role: 'assistant', content: '', calls: [['b3', 'calendar_events_search', { start_date: '2026-12-02', end_date: '2026-12-02', keyword: null }]] }] },
@@ -1141,7 +1142,7 @@ window.addEventListener('DOMContentLoaded', () => {
         { log: '第 4 轮：又一次搜索。', add: [{ role: 'assistant', content: '', calls: [['c4', 'mail_search', { query: '报价' }]] }] },
         { log: '执行：没有结果。<b>步数已用完（4/4）</b>。', add: [{ role: 'tool', id: 'c4', content: '0 封邮件' }] },
         { log: 'loop <b>不再执行工具</b>，追加一条要求直接回答的消息，最后请求模型一次。', add: [{ role: 'user', content: '已达到步数上限。不要再调用工具，根据目前掌握的信息直接回答，并列出还没完成的部分。' }] },
-        { log: '模型给出"尽力而为"的回答和后续建议，<code>hitStepLimit = true</code>。更好的修复是改进工具：让 mail_search 支持按发件人域名和日期范围过滤，并在 0 结果时提示可用的过滤条件。', add: [{ role: 'assistant', content: '没有找到上个月的报价单邮件。已尝试 4 组关键词。建议：告诉我供应商名称，或确认报价单是否通过附件以外的方式发送。', calls: [] }], end: true, limit: true },
+        { log: '模型给出"尽力而为"的回答和后续建议，<span data-lang="ts"><code>hitStepLimit = true</code></span><span data-lang="go"><code>HitStepLimit = true</code></span>。更好的修复是改进工具：让 mail_search 支持按发件人域名和日期范围过滤，并在 0 结果时提示可用的过滤条件。', add: [{ role: 'assistant', content: '没有找到上个月的报价单邮件。已尝试 4 组关键词。建议：告诉我供应商名称，或确认报价单是否通过附件以外的方式发送。', calls: [] }], end: true, limit: true },
       ],
     },
   ];

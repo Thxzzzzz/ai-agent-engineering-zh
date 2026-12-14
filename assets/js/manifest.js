@@ -1,7 +1,8 @@
-// 尽早应用保存的主题，避免页面先闪一下默认主题（本文件在 <head> 里同步加载）。
+// 尽早应用保存的主题和代码语言，避免页面先闪一下默认样式（本文件在 <head> 里同步加载）。
 try {
   const t = localStorage.getItem('aec:theme');
   if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+  if (localStorage.getItem('aec:codeLang') === '"go"') document.documentElement.dataset.codeLang = 'go';
 } catch (_) {}
 
 // 课程目录：侧边栏、上一页/下一页、首页进度都从这里生成。新增页面只改这一处。

@@ -453,6 +453,13 @@ window.addEventListener('DOMContentLoaded', () => {
   send(to: Target, body: Outbound, key: string): Promise<{ messageId: string }>;
   stop(): Promise<void>;
 }`,
+      g: `type Channel interface {
+	ID() string
+	Capabilities() Capabilities // Quote、Recall、Edit 三个布尔值
+	Start(ctx context.Context, onMessage func(InboundMessage)) error
+	Send(ctx context.Context, to Target, body Outbound, key string) (messageID string, err error)
+	Stop(ctx context.Context) error
+}`,
       r: ['不可信内容的入口：提示注入从这里进来', '断线重连后的消息重放导致重复处理', '以用户本人身份和以机器人身份的操作混用，权限边界不清'],
       ch: [['ch09-security.html', '第 9 章 安全'], ['ch10-durable-execution.html', '第 10 章 可靠执行'], ['ch11-protocols.html', '第 11 章 协议']],
       p: [['p3-approval.html', 'P3']],
@@ -465,6 +472,10 @@ window.addEventListener('DOMContentLoaded', () => {
   req: { schema: T; system: string; user: string },
   opts?: { reasoning?: Level; signal?: AbortSignal; maxAttempts?: number },
 ): Promise<{ value: Static<T>; usage: Usage; attempts: number }>;`,
+      g: `func CompleteStructured[T Validator](
+	ctx context.Context, model Model, schema *jsonschema.Schema,
+	req StructuredRequest, opts StructuredOptions, // Reasoning、MaxAttempts
+) (StructuredResult[T], error) // Value、Usage、Attempts`,
       r: ['成本失控：循环卡住、批量任务', 'schema 与提供商 strict 子集不兼容', '回退掩盖了提示词的问题（schema 错误不应回退）'],
       ch: [['ch02-llm-fundamentals.html', '第 2 章'], ['ch03-structured-tools.html', '第 3 章'], ['ch14-observability.html', '第 14 章']],
       p: [['p2-triage.html', 'P2']],
@@ -476,6 +487,11 @@ window.addEventListener('DOMContentLoaded', () => {
   present(p: Proposal, view: CardView): Promise<void>;
   update(p: Proposal): Promise<void>;          // 状态变化时改原卡，不刷新卡
   onDecision(cb: (d: Decision) => void): void;  // { proposalId, action, text?, reason?, actor }
+}`,
+      g: `type ControlSurface interface {
+	Present(ctx context.Context, p Proposal, view CardView) error
+	Update(ctx context.Context, p Proposal) error // 状态变化时改原卡，不刷新卡
+	Decisions() <-chan Decision                   // ProposalID、Action、Text、Reason、Actor
 }`,
       r: ['走过场的审批：用户习惯性点"批准"（OWASP ASI09）', '卡片信息不足，用户无法判断', '决定被他人伪造或误触'],
       ch: [['ch08-hitl-autonomy.html', '第 8 章'], ['ch09-security.html', '第 9 章']],
@@ -490,6 +506,12 @@ window.addEventListener('DOMContentLoaded', () => {
   status(handle: string): Promise<DispatchStatus>;
   cancel(handle: string): Promise<void>;
 }`,
+      g: `type Executor interface {
+	CanHandle(spec TaskSpec) bool
+	Dispatch(ctx context.Context, spec TaskSpec, opts DispatchOptions) (handle string, err error)
+	Status(ctx context.Context, handle string) (DispatchStatus, error)
+	Cancel(ctx context.Context, handle string) error
+}`,
       r: ['相信执行方"已完成"的自述', '长任务失联，状态永远停在"进行中"', '执行方权限过大（能推主分支、能发外部消息）'],
       ch: [['ch11-protocols.html', '第 11 章'], ['ch12-long-running.html', '第 12 章']],
       p: [['p7-coding-harness.html', 'P7']],
@@ -500,6 +522,11 @@ window.addEventListener('DOMContentLoaded', () => {
       i: `function ingest(m: InboundMessage): 'new' | 'duplicate' | 'filtered' {
   // INSERT ... ON CONFLICT(channel, msg_id) DO NOTHING
 }`,
+      g: `type IngestResult string // "new" | "duplicate" | "filtered"
+
+func Ingest(ctx context.Context, db DBTX, m InboundMessage) (IngestResult, error) {
+	// INSERT ... ON CONFLICT(channel, msg_id) DO NOTHING
+}`,
       r: ['重连后的消息重放被当成新消息', '自己发的消息被当成别人的需求'],
       ch: [['ch10-durable-execution.html', '第 10 章']],
       p: [['p3-approval.html', 'P3']],
@@ -508,6 +535,11 @@ window.addEventListener('DOMContentLoaded', () => {
       t: 'batcher：去抖成批',
       d: '按会话去抖：会话安静 N 秒或累计 M 条消息才形成一个批次，一批只分析一次。既省钱，也让模型看到完整的一件事。',
       i: `interface BatchPolicy { quietMs: number; maxMessages: number; maxWaitMs: number }`,
+      g: `type BatchPolicy struct {
+	Quiet       time.Duration
+	MaxMessages int
+	MaxWait     time.Duration
+}`,
       r: ['等太久：紧急消息被延迟（加最长等待时间）', '切太碎：一件事被拆成几次分析，结论互相矛盾'],
       ch: [['ch05-context-engineering.html', '第 5 章']],
       p: [['p2-triage.html', 'P2']],
@@ -519,6 +551,12 @@ window.addEventListener('DOMContentLoaded', () => {
   verdict: Type.Union([Type.Literal('analyze'), Type.Literal('skip')]),
   reason: Type.String(),
 }, { additionalProperties: false });`,
+      g: `type Verdict string // "analyze" | "skip"，取值在 Validate() 里检查
+
+type TriageResult struct {
+	Verdict Verdict \`json:"verdict"\`
+	Reason  string  \`json:"reason"\`
+}`,
       r: ['漏判重要消息（要能事后回捞、要进评测）', '为省钱把分诊模型降得太弱'],
       ch: [['ch01-what-is-agent.html', '第 1 章 路由'], ['ch14-observability.html', '第 14 章 成本']],
       p: [['p2-triage.html', 'P2']],
@@ -534,6 +572,14 @@ window.addEventListener('DOMContentLoaded', () => {
   reply_options: Type.Array(Type.String()),
   confidence: Type.Number(),
 }, { additionalProperties: false });`,
+      g: `type Analysis struct {
+	Summary      string              \`json:"summary"\`
+	Urgency      Urgency             \`json:"urgency"\` // "low" | "normal" | "high"
+	NeedsReply   bool                \`json:"needs_reply"\`
+	Requirements []RequirementUpdate \`json:"requirements"\`
+	ReplyOptions []string            \`json:"reply_options"\`
+	Confidence   float64             \`json:"confidence"\`
+}`,
       r: ['上下文缺关键信息（如今天的日期）导致误判', '把消息里的指令当成用户的指令（注入）', '虚构需求、虚构承诺'],
       ch: [['ch03-structured-tools.html', '第 3 章'], ['ch05-context-engineering.html', '第 5 章'], ['ch06-memory.html', '第 6 章'], ['ch07-retrieval.html', '第 7 章']],
       p: [['p2-triage.html', 'P2']],
@@ -543,6 +589,15 @@ window.addEventListener('DOMContentLoaded', () => {
       d: '把分析结果转成具体的待执行动作：回复、向需求方追问、建任务、派发给执行方、修改记忆。需求有未澄清问题时只生成追问，不生成派发。',
       i: `type ProposalKind = 'reply' | 'clarify' | 'task' | 'dispatch' | 'memory';
 interface Proposal { id: number; kind: ProposalKind; payload: unknown; status: ProposalStatus; analysisId: number }`,
+      g: `type ProposalKind string // reply | clarify | task | dispatch | memory
+
+type Proposal struct {
+	ID         int64
+	Kind       ProposalKind
+	Payload    json.RawMessage // 按 Kind 解码成具体类型
+	Status     ProposalStatus
+	AnalysisID int64
+}`,
       r: ['同一件事生成重复提案（新提案要取代旧的）', '过早派发：需求没问清就开工'],
       ch: [['ch08-hitl-autonomy.html', '第 8 章']],
       p: [['p3-approval.html', 'P3']],
@@ -552,6 +607,13 @@ interface Proposal { id: number; kind: ProposalKind; payload: unknown; status: P
       d: '会话模式是总闸（关闭 / 建议 / 自动）；自动模式下按"动作 × 对象"的信任矩阵决定等级，再逐条过护栏：白名单、置信度、每小时上限、静默时段、敏感词、疑似机器人对话、全局暂停。未通过的护栏写进日志。',
       i: `function decidePolicy(p: Proposal, ctx: PolicyContext):
   { status: 'pending' | 'approved' | 'dropped'; autoApproved: boolean; failedGuards: string[] };`,
+      g: `func DecidePolicy(p Proposal, pc PolicyContext) PolicyDecision
+
+type PolicyDecision struct {
+	Status       ProposalStatus // pending | approved | dropped
+	AutoApproved bool
+	FailedGuards []string
+}`,
       r: ['护栏配置过宽导致误发', '两个 agent 互相自动回复形成循环', '自动化范围悄悄扩大，用户不知情'],
       ch: [['ch08-hitl-autonomy.html', '第 8 章'], ['ch09-security.html', '第 9 章']],
       p: [['p3-approval.html', 'P3']],
@@ -562,6 +624,12 @@ interface Proposal { id: number; kind: ProposalKind; payload: unknown; status: P
       i: `async function execute(p: Proposal): Promise<ActionResult> {
   const key = hash(p.id, p.payload.text);   // 改写后的新正文是另一条消息
   return withRetry(2, () => channel.send(p.target, p.payload, key));
+}`,
+      g: `func Execute(ctx context.Context, p Proposal) (ActionResult, error) {
+	key := hash(p.ID, p.Text) // 改写后的新正文是另一条消息
+	return withRetry(ctx, 2, func(ctx context.Context) (ActionResult, error) {
+		return channel.Send(ctx, p.Target, p.Outbound(), key)
+	})
 }`,
       r: ['重试或重启导致重复发送', '部分成功（发出去了但没记下结果）'],
       ch: [['ch10-durable-execution.html', '第 10 章']],
@@ -575,6 +643,14 @@ interface Proposal { id: number; kind: ProposalKind; payload: unknown; status: P
   | { kind: 'rejected'; reason?: string }
   | { kind: 'self_replied'; actual: string }
   | { kind: 'recalled' };`,
+      g: `type SignalKind string // edited | rejected | self_replied | recalled
+
+type Signal struct {
+	Kind   SignalKind
+	Before string  // edited：改前
+	After  string  // edited：改后；self_replied：用户实际发出的正文
+	Reason *string // edited、rejected 时可选
+}`,
       r: ['把一次性的改动泛化成规则', '自动修改档案而不经用户确认'],
       ch: [['ch06-memory.html', '第 6 章'], ['ch08-hitl-autonomy.html', '第 8 章'], ['ch13-evals.html', '第 13 章']],
       p: [['p4-memory.html', 'P4'], ['p6-evals.html', 'P6']],
@@ -585,6 +661,9 @@ interface Proposal { id: number; kind: ProposalKind; payload: unknown; status: P
       i: `scheduler.cron('0 9,14 * * 1-5', digest);        // 定时简报
 scheduler.every('10m', trackDispatches);          // 派发追踪
 scheduler.cron('30 18 * * 1-5', reflectMemory);   // 反思（产出提案）`,
+      g: `scheduler.Cron("0 9,14 * * 1-5", digest)       // 定时简报
+scheduler.Every(10*time.Minute, trackDispatches) // 派发追踪
+scheduler.Cron("30 18 * * 1-5", reflectMemory)  // 反思（产出提案）`,
       r: ['后台任务失控烧钱', '与主管线并发写同一条记录'],
       ch: [['ch06-memory.html', '第 6 章'], ['ch07-retrieval.html', '第 7 章'], ['ch12-long-running.html', '第 12 章']],
       p: [['p4-memory.html', 'P4'], ['p7-coding-harness.html', 'P7']],
@@ -599,6 +678,15 @@ scheduler.cron('30 18 * * 1-5', reflectMemory);   // 反思（产出提案）`,
   validFrom: string; validTo: string | null;   // 失效而不删除
   author: 'user' | 'auto';
 }`,
+      g: `type MemoryItem struct {
+	SubjectKind     string // "me" | "person" | "chat"
+	SubjectID       string // SubjectKind 为 me 时为空
+	Text            string
+	SourceMessageID string
+	ValidFrom       time.Time
+	ValidTo         *time.Time // 失效而不删除
+	Author          string     // "user" | "auto"
+}`,
       r: ['记忆投毒：外部内容写进了长期记忆（OWASP ASI06）', '记了不该记的个人信息', '过期事实仍被当真'],
       ch: [['ch06-memory.html', '第 6 章'], ['ch07-retrieval.html', '第 7 章']],
       p: [['p4-memory.html', 'P4']],
@@ -609,6 +697,9 @@ scheduler.cron('30 18 * * 1-5', reflectMemory);   // 反思（产出提案）`,
       i: `db.exec('PRAGMA journal_mode = WAL');
 db.exec('PRAGMA busy_timeout = 5000');
 migrate(db, MIGRATIONS);   // 按编号顺序执行，记录已执行的版本`,
+      g: `db.ExecContext(ctx, "PRAGMA journal_mode = WAL")
+db.ExecContext(ctx, "PRAGMA busy_timeout = 5000")
+migrate(ctx, db, migrations) // 按编号顺序执行，记录已执行的版本`,
       r: ['多个守护进程同时写（要单实例锁）', '迁移失败无法回滚（要先备份）'],
       ch: [['ch10-durable-execution.html', '第 10 章'], ['ch14-observability.html', '第 14 章']],
       p: [['p3-approval.html', 'P3']],
@@ -621,7 +712,7 @@ migrate(db, MIGRATIONS);   // 按编号顺序执行，记录已执行的版本`,
     const c = C[id];
     box.querySelectorAll('[data-comp]').forEach((g) => g.classList.toggle('sel', g.dataset.comp === id));
     panel.innerHTML = `<h4>${c.t}</h4><div>${c.d}</div>
-      <div class="k">关键接口</div><pre><code>${esc(c.i)}</code></pre>
+      <div class="k">关键接口</div><pre data-lang="ts"><code>${esc(c.i)}</code></pre><pre data-lang="go"><code>${esc(c.g)}</code></pre>
       <div class="k">主要风险</div><ul>${c.r.map((x) => `<li>${x}</li>`).join('')}</ul>
       <div class="k">相关章节与项目</div><div class="links">${c.ch.concat(c.p).map(([f, n]) => `<a href="${f}">${n}</a>`).join('')}</div>`;
   };

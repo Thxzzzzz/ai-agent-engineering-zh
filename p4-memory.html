@@ -24,7 +24,7 @@
 <div class="eyebrow">跟练项目 · P4</div>
 <h1>P4 · 长期记忆模块：记得住、记得对、改得了</h1>
 <p class="lead">一个替你处理日常事务的 agent，必须记得"谁负责什么""他习惯怎么沟通""上次说好了什么"。但记忆做不好比没有记忆更糟：记错了的事会被反复当成事实使用。这个项目做一个可追溯、会失效、能删除的记忆模块。</p>
-<div class="meta"><span>约 150 分钟</span><span>前置：P3、第 6 章、第 7 章</span><span>产出：src/memory/ + 迁移 2 + 10 个测试</span></div>
+<div class="meta"><span>约 150 分钟</span><span>前置：P3、第 6 章、第 7 章</span><span>产出：<span data-lang="ts">src/memory/</span><span data-lang="go">memory/</span> + 迁移 2 + 10 个测试</span></div>
 
 <div class="goals"><b>做完你能</b>
 <ul>
@@ -91,30 +91,31 @@
 <h2>3 · 练到的能力</h2>
 <table>
 <tr><th>能力</th><th>落在哪个文件</th><th>理论在哪</th></tr>
-<tr><td>事实抽取与出处核对</td><td><code>src/memory/ingest.ts</code></td><td><a href="ch06-memory.html">第 6 章</a></td></tr>
-<tr><td>记忆更新操作、失效而非删除、双时间轴</td><td><code>src/memory/ingest.ts</code>、<code>store.ts</code></td><td><a href="ch06-memory.html">第 6 章</a></td></tr>
-<tr><td>全文检索、加权打分、可插拔的向量相关性</td><td><code>src/memory/store.ts</code>、<code>retrieve.ts</code></td><td><a href="ch07-retrieval.html">第 7 章</a></td></tr>
-<tr><td>反思生成待审批提案</td><td><code>src/memory/profile.ts</code></td><td><a href="ch08-hitl-autonomy.html">第 8 章</a></td></tr>
-<tr><td>隐私边界与彻底删除</td><td><code>prompts/memory-extract.md</code>、<code>forget()</code></td><td><a href="ch09-security.html">第 9 章</a></td></tr>
+<tr><td>事实抽取与出处核对</td><td><span data-lang="ts"><code>src/memory/ingest.ts</code></span><span data-lang="go"><code>memory/ingest.go</code></span></td><td><a href="ch06-memory.html">第 6 章</a></td></tr>
+<tr><td>记忆更新操作、失效而非删除、双时间轴</td><td><span data-lang="ts"><code>src/memory/ingest.ts</code>、<code>store.ts</code></span><span data-lang="go"><code>memory/ingest.go</code>、<code>store.go</code></span></td><td><a href="ch06-memory.html">第 6 章</a></td></tr>
+<tr><td>全文检索、加权打分、可插拔的向量相关性</td><td><span data-lang="ts"><code>src/memory/store.ts</code>、<code>retrieve.ts</code></span><span data-lang="go"><code>memory/store.go</code>、<code>retrieve.go</code></span></td><td><a href="ch07-retrieval.html">第 7 章</a></td></tr>
+<tr><td>反思生成待审批提案</td><td><span data-lang="ts"><code>src/memory/profile.ts</code></span><span data-lang="go"><code>memory/profile.go</code></span></td><td><a href="ch08-hitl-autonomy.html">第 8 章</a></td></tr>
+<tr><td>隐私边界与彻底删除</td><td><code>prompts/memory-extract.md</code>、<span data-lang="ts"><code>forget()</code></span><span data-lang="go"><code>memory.Forget()</code></span></td><td><a href="ch09-security.html">第 9 章</a></td></tr>
 </table>
 
 <h2>4 · 前置</h2>
 <ul>
   <li>完成 <a href="p3-approval.html">P3</a>：本项目往同一个数据库追加迁移，并复用提案表来审批档案修改。</li>
-  <li>完成 <a href="p2-triage.html">P2</a>：抽取和选操作都用 <code>completeStructured</code>，提示词沿用 P2 的版本化文件。</li>
+  <li>完成 <a href="p2-triage.html">P2</a>：抽取和选操作都用 <span data-lang="ts"><code>completeStructured</code></span><span data-lang="go"><code>structured.Complete</code></span>，提示词沿用 P2 的版本化文件。</li>
 </ul>
 
 <h2>5 · 分步实现</h2>
 <div class="callout tip"><b>参考实现</b>
-<p>本项目的完整代码在课程仓库的 <code>agent-lab/</code> 目录：<code>src/memory/</code>、<code>prompts/memory-*.md</code> 与 <code>tests/memory.test.ts</code>。所有项目共用一个仓库、一套测试，说明见 <a href="agent-lab/README.md">agent-lab/README.md</a>。建议先自己写，卡住了再对照。</p></div>
+<p>本项目的完整代码在课程仓库的 <span data-lang="ts"><code>agent-lab/</code> 目录：<code>src/memory/</code>、<code>prompts/memory-*.md</code> 与 <code>tests/memory.test.ts</code>。所有项目共用一个仓库、一套测试，说明见 <a href="agent-lab/README.md">agent-lab/README.md</a></span><span data-lang="go"><code>agent-lab-go/</code> 目录：<code>memory/</code>、<code>cmd/memory/</code>、<code>prompts/memory-*.md</code> 与 <code>memory/memory_test.go</code>。所有项目共用一个 Go 模块、一套测试，说明见 <a href="agent-lab-go/README.md">agent-lab-go/README.md</a></span>。建议先自己写，卡住了再对照。</p></div>
 
 <h3>第 1 步：追加迁移 2</h3>
-<p>在 <code>src/store/migrations.ts</code> 的数组末尾追加第 2 个迁移（完整文件见 <a href="p3-approval.html">P3 第 1 步</a>）。三个设计点：</p>
+<p>在 <span data-lang="ts"><code>src/store/migrations.ts</code> 的数组</span><span data-lang="go"><code>store/migrations.go</code> 的 <code>migrations</code> 切片</span>末尾追加第 2 个迁移（完整文件见 <a href="p3-approval.html">P3 第 1 步</a>）。三个设计点：</p>
 <ul>
   <li><strong>两条时间轴</strong>：<code>valid_from</code>/<code>valid_to</code> 记"这件事在现实中什么时候成立"，<code>created_at</code> 记"我们什么时候知道的"。下周才听说"同事甲上周起负责月报"，两者就不一样。</li>
   <li><strong>全文索引用 trigram 分词</strong>：中文没有空格，默认分词器会把一整句当成一个词。trigram 按三字片段建索引，不需要额外的中文分词器。</li>
   <li><strong>手写备注单独一列</strong>：<code>profiles.manual_notes</code> 只有人能写，自动综合永远不碰它。</li>
 </ul>
+<div data-lang="ts">
 <pre data-title="src/store/migrations.ts（追加的第 2 项）"><code>
   // 2：长期记忆与人物档案（P4）
   `
@@ -124,8 +125,20 @@
   CREATE TABLE profiles ( … );
   `,
 </code></pre>
+</div>
+<div data-lang="go">
+<pre data-title="store/migrations.go（追加的第 2 项）"><code>
+	// 2：长期记忆与人物档案（P4）
+	`
+  CREATE TABLE memories ( … 见 P3 第 1 步的完整文件 … );
+  CREATE INDEX memories_valid_subject ON memories(subject) WHERE valid_to IS NULL;
+  CREATE VIRTUAL TABLE memories_fts USING fts5(memory_id UNINDEXED, subject, content, tokenize = 'trigram');
+  CREATE TABLE profiles ( … );
+  `,
+</code></pre>
+</div>
 
-<h3>第 2 步：存储与全文检索 <code>src/memory/store.ts</code></h3>
+<h3>第 2 步：存储与全文检索 <span data-lang="ts"><code>src/memory/store.ts</code></span><span data-lang="go"><code>memory/store.go</code></span></h3>
 <p>写入记忆和写入全文索引放在一个事务里。检索时把查询拆成三字片段再用 OR 连起来，命中的片段越多，<code>bm25()</code> 越靠前（SQLite 的 bm25 越小越相关，所以按升序排）。</p>
 <pre data-title="src/memory/store.ts"><code class="lang-ts">
 import type { Database } from 'bun:sqlite';
@@ -438,8 +451,8 @@ func Forget(ctx context.Context, db *sql.DB, subject string) (int, error) {
 </code></pre>
 <div class="callout tip"><b>失效与删除是两件事</b><p>自动流程发现"情况变了"用<strong>失效</strong>：旧事实留着、标明截止时间。用户说"把这个人的记录都删了"用<strong>删除</strong>：记忆、索引、档案一起删干净。别用失效去应付用户的删除请求。</p></div>
 
-<h3>第 3 步：检索打分 <code>src/memory/retrieve.ts</code></h3>
-<p>先用全文检索粗筛出 30 条候选，再在候选里打分取前几条。传入 <code>embedder</code> 就用向量余弦相似度替换关键词相关性——接口留好了，但默认不依赖任何外部向量服务。被检索到的记忆会刷新"最近访问时间"，常用的不容易沉底。</p>
+<h3>第 3 步：检索打分 <span data-lang="ts"><code>src/memory/retrieve.ts</code></span><span data-lang="go"><code>memory/retrieve.go</code></span></h3>
+<p>先用全文检索粗筛出 30 条候选，再在候选里打分取前几条。<span data-lang="ts">传入 <code>embedder</code></span><span data-lang="go">在 <code>RetrieveOptions</code> 里给了 <code>Embedder</code></span> 就用向量余弦相似度替换关键词相关性——接口留好了，但默认不依赖任何外部向量服务。被检索到的记忆会刷新"最近访问时间"，常用的不容易沉底。</p>
 <pre data-title="src/memory/retrieve.ts"><code class="lang-ts">
 import type { Database } from 'bun:sqlite';
 import { type Candidate, searchMemories } from './store';
@@ -672,7 +685,7 @@ UPDATE、INVALIDATE、NOOP 必须在 target_id 填已有记忆的 id；ADD 时 t
 只有 UPDATE 需要 content，其余为 null。reason 用一句话说明理由。
 </code></pre>
 
-<h3>第 5 步：写入流程 <code>src/memory/ingest.ts</code></h3>
+<h3>第 5 步：写入流程 <span data-lang="ts"><code>src/memory/ingest.ts</code></span><span data-lang="go"><code>memory/ingest.go</code></span></h3>
 <p>对照第 1 节的动画读。四种操作借鉴了 Mem0 论文的 ADD / UPDATE / DELETE / NOOP，但把 DELETE 换成了 INVALIDATE：矛盾的旧事实不删，只失效。</p>
 <pre data-title="src/memory/ingest.ts"><code class="lang-ts">
 import type { Database } from 'bun:sqlite';
@@ -954,7 +967,7 @@ func deref(s *string, fallback string) string {
 }
 </code></pre>
 
-<h3>第 6 步：人物档案与反思 <code>src/memory/profile.ts</code></h3>
+<h3>第 6 步：人物档案与反思 <span data-lang="ts"><code>src/memory/profile.ts</code></span><span data-lang="go"><code>memory/profile.go</code></span></h3>
 <p>零散的记忆条目不适合直接塞进上下文，定期把一个人的有效记忆综合成一份简短的档案。反思则从你在 P3 里的拒绝和改写中找稳定规律（比如"给他的回复总是被我改短"），生成<strong>待审批</strong>的档案修改提案——agent 不能自己改自己对人的认识。</p>
 <pre data-title="src/memory/profile.ts"><code class="lang-ts">
 import type { Database } from 'bun:sqlite';
@@ -1312,7 +1325,7 @@ func equalPtr(a, b *string) bool {
 </code></pre>
 <div class="callout warn"><b>"改前"核对</b><p>提案生成后、批准之前，你可能已经手动改过这份档案。批准时如果发现当前值和提案里记的"改前"不一致，就拒绝覆盖，让人重新生成。这和 P3 的状态检查是同一个思路：<strong>基于过时信息的写入要失败，而不是静默覆盖</strong>。</p></div>
 
-<h3>第 7 步：命令行入口 <code>src/memory/main.ts</code></h3>
+<h3>第 7 步：命令行入口 <span data-lang="ts"><code>src/memory/main.ts</code></span><span data-lang="go"><code>cmd/memory/main.go</code></span></h3>
 <pre data-title="src/memory/main.ts"><code class="lang-ts">
 import { OpenAICompatibleModel } from '../models/openai-compatible';
 import { openDb } from '../store/db';
@@ -1901,7 +1914,7 @@ func TestForgetDeletesEverything(t *testing.T) {
 <tr><td>手写记忆不被自动改</td><td>自动流程覆盖了人亲手写的内容</td></tr>
 <tr><td>重要且最近的排在前面</td><td>打分公式写错（比如忘了归一化，让某一项压倒其他）</td></tr>
 <tr><td>失效记忆检索不到</td><td>过时的事实继续影响判断</td></tr>
-<tr><td>向量相关性可插拔</td><td>embedder 接口被写死，换检索方式要改调用方</td></tr>
+<tr><td>向量相关性可插拔</td><td><span data-lang="ts">embedder</span><span data-lang="go">Embedder</span> 接口被写死，换检索方式要改调用方</td></tr>
 <tr><td>反思生成待审批提案</td><td>反思直接改档案，跳过了人的审批</td></tr>
 <tr><td>档案被改过时拒绝覆盖</td><td>基于过时信息的修改静默覆盖了人的修改</td></tr>
 <tr><td>档案修改不进发件箱</td><td>本地修改被当成对外消息发了出去</td></tr>
@@ -1931,7 +1944,7 @@ func TestForgetDeletesEverything(t *testing.T) {
 
 <h2>8 · 验收标准</h2>
 <ul class="checklist">
-  <li><code>bun test</code> 全部通过（累计 38 个）</li>
+  <li><span data-lang="ts"><code>bun test</code></span><span data-lang="go"><code>go test ./...</code></span> 全部通过（累计 38 个）</li>
   <li>用真实模型对一段包含"负责人变更"的对话运行 ingest，能看到 INVALIDATE 及新旧两条记录</li>
   <li><code>recall</code> 的输出里能看到每条记忆的三项分数，并能解释排第一的原因</li>
   <li>对同一段对话运行两次 ingest，第二次大多是 NOOP，记忆数不会翻倍</li>
@@ -1951,7 +1964,7 @@ func TestForgetDeletesEverything(t *testing.T) {
 <ul>
   <li><strong>什么都记</strong>：记忆库膨胀，检索噪音越来越大。抽取提示词里"不记什么"和重要性打分是第一道闸。</li>
   <li><strong>用删除处理矛盾</strong>：历史消失了，出错时无从追查。</li>
-  <li><strong>trigram 查询太短</strong>：少于三个字的查询不会命中任何片段（<code>ftsQuery</code> 返回 null）。对很短的查询，回退到按主体列出全部有效记忆。</li>
+  <li><strong>trigram 查询太短</strong>：少于三个字的查询不会命中任何片段（<span data-lang="ts"><code>ftsQuery</code> 返回 null</span><span data-lang="go"><code>FTSQuery</code> 返回空字符串</span>）。对很短的查询，回退到按主体列出全部有效记忆。</li>
   <li><strong>把全部记忆塞进上下文</strong>：记忆越多，模型越容易被无关条目带偏。只放检索出的前几条和一份简短的档案。</li>
   <li><strong>让模型直接写数据库</strong>：模型只"建议操作"，所有 id、出处、权限都由代码校验后执行。</li>
 </ul>

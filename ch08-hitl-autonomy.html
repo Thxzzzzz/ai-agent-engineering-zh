@@ -435,6 +435,7 @@ func Decide(p Proposal, ctx PolicyContext) Decision {
 <div class="tabs">
 <div class="tab-panel" data-label="OpenAI Agents SDK">
 <p>在工具上声明 <code>needsApproval</code>（布尔值或异步函数），运行到这个工具时不执行，而是出现在 <code>result.interruptions</code> 里；人做决定后调用 <code>state.approve()</code> / <code>state.reject()</code>，再把状态交回 <code>run</code> 继续。</p>
+<p data-lang="go">Go 版不依赖这个 SDK：下面的代码在第 4 章的循环上手写同一机制。工具带 <code>NeedsApproval</code>，<code>Run</code> 遇到还没批准的调用就停下，把它放进 <code>RunState.Interruptions</code> 返回；人批准后把调用 ID 记进 <code>Approved</code>，再把状态交回 <code>Run</code> 继续。</p>
 <pre data-title="@openai/agents（TypeScript）"><code class="lang-ts">
 import { Agent, run, tool, RunState } from '@openai/agents';
 import { z } from 'zod';
@@ -524,6 +525,7 @@ func approveRun(ctx context.Context, db *sql.DB, runID string) (RunState, error)
 </div>
 <div class="tab-panel" data-label="LangGraph">
 <p>在节点里调用 <code>interrupt()</code> 暂停，需要配置 checkpointer 和 <code>thread_id</code>；恢复时传入 <code>new Command({ resume: 值 })</code>。</p>
+<p data-lang="go">Go 版不依赖 LangGraph，下面手写出同样的语义：节点里调用 <code>rt.Interrupt()</code>，还没有恢复值时它返回 <code>ErrInterrupted</code>，节点原样返回这个错误就暂停了；恢复时把恢复值存进线程的检查点，再把节点从头跑一遍。</p>
 <pre data-title="LangGraph（TypeScript）"><code class="lang-ts">
 import { interrupt, Command } from '@langchain/langgraph';
 
@@ -592,7 +594,8 @@ func approveAndSend(ctx context.Context, rt *NodeRuntime, s State) (State, error
 <p>三个必须知道的坑：</p>
 <ul>
   <li><strong>恢复时整个节点从头重跑。</strong>所以 <code>interrupt()</code> 之前不要放副作用；非放不可的必须幂等，或者挪到单独的节点里。</li>
-  <li><strong>不要用 try/catch 包住 <code>interrupt()</code>。</strong>它靠抛出特殊异常实现暂停，被吞掉就不会暂停。</li>
+  <li data-lang="ts"><strong>不要用 try/catch 包住 <code>interrupt()</code>。</strong>它靠抛出特殊异常实现暂停，被吞掉就不会暂停。</li>
+  <li data-lang="go"><strong>不要吞掉 <code>ErrInterrupted</code>。</strong>暂停靠这个错误一路返回到调度层，被吞掉就不会暂停（LangGraph 里对应的是 <code>interrupt()</code> 抛出的特殊异常，同样不能被 try/catch 吞掉）。</li>
   <li><strong>同一节点多次 interrupt 的顺序必须稳定。</strong>恢复值是按调用顺序的下标匹配的，条件分支里时有时无的 interrupt 会导致答案对错位置。</li>
 </ul>
 </div>

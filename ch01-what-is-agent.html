@@ -123,7 +123,7 @@
 <figcaption>图 1-2 Agent loop。可以点"自动播放"，或用圆点跳到任意一步。</figcaption>
 </figure>
 
-<p>把这个过程写成伪代码，核心只有十几行。第 4 章和跟练项目 P1 会把它写成能跑的 TypeScript：</p>
+<p>把这个过程写成伪代码，核心只有十几行。第 4 章和跟练项目 P1 会把它写成能跑的 <span data-lang="ts">TypeScript</span><span data-lang="go">Go</span>：</p>
 <pre data-title="agent loop 的骨架（伪代码）"><code class="lang-ts">
 const messages = [system(prompt), user(goal)];
 for (let step = 0; step < MAX_STEPS; step++) {

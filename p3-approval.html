@@ -36,6 +36,7 @@
 
 <h2>1 · 成品是什么</h2>
 <p>一个命令行工具。分诊结果里需要回复的工单变成待审批的提案；你可以列出、查看、改写后批准、拒绝（并写理由）；批准后的消息经发件箱发出。下面是一次实际运行：</p>
+<div data-lang="ts">
 <pre data-title="终端"><code class="lang-bash">
 $ bun run cli list
 3e3d6d84  pending   同事甲  收到，下午给你
@@ -48,9 +49,24 @@ $ bun run cli send
 $ bun run cli list
 3e3d6d84  done      同事甲  收到，3 点前给你
 </code></pre>
+</div>
+<div data-lang="go">
+<pre data-title="终端"><code class="lang-bash">
+$ go run ./cmd/cli list
+pbfcwkah  pending   同事甲  收到，下午给你
+$ go run ./cmd/cli approve pbfcwkah --edit "收到，3 点前给你"
+已批准 pbfcwkah，执行 send 发出
+$ go run ./cmd/cli approve pbfcwkah
+✗ 状态冲突：提案 pbfcwkah 当前是 approved，不能改成 approved
+$ go run ./cmd/cli send
+已发出 1 条，失败 0 条
+$ go run ./cmd/cli list
+pbfcwkah  done      同事甲  收到，3 点前给你
+</code></pre>
+</div>
 
 <h2>2 · 状态机</h2>
-<p>先把一条提案的一生画清楚。所有状态变化都只经过一个函数 <code>transition()</code>，它只允许图上画出来的箭头。</p>
+<p>先把一条提案的一生画清楚。所有状态变化都只经过一个函数 <span data-lang="ts"><code>transition()</code></span><span data-lang="go"><code>proposals.Transition</code></span>，它只允许图上画出来的箭头。</p>
 <figure class="anim" data-dim>
 <div class="diagram">
 <svg viewBox="0 0 720 290" width="720" role="img" aria-label="提案状态机">
@@ -108,17 +124,18 @@ $ bun run cli list
 <h2>4 · 练到的能力</h2>
 <table>
 <tr><th>能力</th><th>落在哪个文件</th><th>理论在哪</th></tr>
-<tr><td>提案模式与 L4 审批者</td><td><code>src/proposals.ts</code>、<code>src/cli.ts</code></td><td><a href="ch08-hitl-autonomy.html">第 8 章</a></td></tr>
-<tr><td>状态机、事务性发件箱、幂等键</td><td><code>src/proposals.ts</code>、<code>src/outbox.ts</code></td><td><a href="ch10-durable-execution.html">第 10 章</a></td></tr>
-<tr><td>崩溃恢复与"结果未知"的处理</td><td><code>recoverInterrupted</code></td><td><a href="ch10-durable-execution.html">第 10 章</a></td></tr>
-<tr><td>策略与护栏（敏感词、频率、静默时段）</td><td><code>src/policy.ts</code></td><td><a href="ch08-hitl-autonomy.html">第 8 章</a>、<a href="ch09-security.html">第 9 章</a></td></tr>
+<tr><td>提案模式与 L4 审批者</td><td><span data-lang="ts"><code>src/proposals.ts</code>、<code>src/cli.ts</code></span><span data-lang="go"><code>proposals/proposals.go</code>、<code>cmd/cli/main.go</code></span></td><td><a href="ch08-hitl-autonomy.html">第 8 章</a></td></tr>
+<tr><td>状态机、事务性发件箱、幂等键</td><td><span data-lang="ts"><code>src/proposals.ts</code>、<code>src/outbox.ts</code></span><span data-lang="go"><code>proposals/proposals.go</code>、<code>outbox/outbox.go</code></span></td><td><a href="ch10-durable-execution.html">第 10 章</a></td></tr>
+<tr><td>崩溃恢复与"结果未知"的处理</td><td><span data-lang="ts"><code>recoverInterrupted</code></span><span data-lang="go"><code>proposals.RecoverInterrupted</code></span></td><td><a href="ch10-durable-execution.html">第 10 章</a></td></tr>
+<tr><td>策略与护栏（敏感词、频率、静默时段）</td><td><span data-lang="ts"><code>src/policy.ts</code></span><span data-lang="go"><code>policy/policy.go</code></span></td><td><a href="ch08-hitl-autonomy.html">第 8 章</a>、<a href="ch09-security.html">第 9 章</a></td></tr>
 </table>
 
 <h2>5 · 分步实现</h2>
 <div class="callout tip"><b>参考实现</b>
-<p>本项目的完整代码在课程仓库的 <code>agent-lab/</code> 目录：<code>src/store/</code>、<code>src/proposals.ts</code>、<code>src/policy.ts</code>、<code>src/outbox.ts</code>、<code>src/cli.ts</code> 与 <code>tests/approval.test.ts</code>。所有项目共用一个仓库、一套测试，说明见 <a href="agent-lab/README.md">agent-lab/README.md</a>。建议先自己写，卡住了再对照。</p></div>
+<p data-lang="ts">本项目的完整代码在课程仓库的 <code>agent-lab/</code> 目录：<code>src/store/</code>、<code>src/proposals.ts</code>、<code>src/policy.ts</code>、<code>src/outbox.ts</code>、<code>src/cli.ts</code> 与 <code>tests/approval.test.ts</code>。所有项目共用一个仓库、一套测试，说明见 <a href="agent-lab/README.md">agent-lab/README.md</a>。建议先自己写，卡住了再对照。</p>
+<p data-lang="go">本项目的完整代码在课程仓库的 <code>agent-lab-go/</code> 目录：<code>store/</code>、<code>proposals/proposals.go</code>、<code>policy/policy.go</code>、<code>outbox/</code>（<code>outbox.go</code>、<code>senders.go</code>、<code>fakeapi.go</code>）、<code>cmd/cli/main.go</code> 与 <code>outbox/approval_test.go</code>。所有项目共用一个模块、一套测试，说明见 <a href="agent-lab-go/README.md">agent-lab-go/README.md</a>。建议先自己写，卡住了再对照。</p></div>
 
-<h3>第 1 步：迁移 <code>src/store/migrations.ts</code></h3>
+<h3>第 1 步：迁移 <span data-lang="ts"><code>src/store/migrations.ts</code></span><span data-lang="go"><code>store/migrations.go</code></span></h3>
 <p>建表语句写在你这个项目自己的迁移清单里，按顺序执行，执行到第几个记在 SQLite 的 <code>user_version</code>。规则只有一条：<strong>只追加，不修改已经发布的迁移</strong>。P4 会在末尾追加第 2 个。下面是加完 P4 之后的完整文件，现在只需要写第 1 个：</p>
 <pre data-title="src/store/migrations.ts"><code class="lang-ts">
 // 迁移按顺序执行，已执行到第几个记在 SQLite 的 user_version 里。只追加，不修改已发布的迁移。
@@ -260,8 +277,8 @@ var migrations = []string{
 </code></pre>
 <div class="callout note"><b>为什么状态用 CHECK 约束</b><p>状态拼错一个字母（<code>'aproved'</code>）是很难发现的 bug：那条记录从此不在任何查询里出现。数据库层的 CHECK 让它在写入时就报错。</p></div>
 
-<h3>第 2 步：打开数据库 <code>src/store/db.ts</code></h3>
-<p>WAL 模式让命令行和后台进程可以同时读写；<code>busy_timeout</code> 让写冲突时等一会儿而不是立刻失败；每个迁移在一个事务里执行，失败就整个回滚。</p>
+<h3>第 2 步：打开数据库 <span data-lang="ts"><code>src/store/db.ts</code></span><span data-lang="go"><code>store/db.go</code></span></h3>
+<p>WAL 模式让命令行和后台进程可以同时读写；<code>busy_timeout</code> 让写冲突时等一会儿而不是立刻失败；每个迁移在一个事务里执行，失败就整个回滚。<span data-lang="go">Go 版的连接池只开一个连接（<code>SetMaxOpenConns(1)</code>）：同一时刻本来就只有一个写者，内存库也不会因为换了连接而变成空库。事务里的读写一律走 <code>*sql.Tx</code>，所以既要能单独调用、又要能放进事务的函数，参数类型写 <code>store.DBTX</code>（<code>*sql.DB</code> 和 <code>*sql.Tx</code> 都满足它）。</span></p>
 <pre data-title="src/store/db.ts"><code class="lang-ts">
 import { Database } from 'bun:sqlite';
 import { migrations } from './migrations';
@@ -360,12 +377,12 @@ func migrate(ctx context.Context, db *sql.DB) error {
 }
 </code></pre>
 
-<h3>第 3 步：提案与状态机 <code>src/proposals.ts</code></h3>
+<h3>第 3 步：提案与状态机 <span data-lang="ts"><code>src/proposals.ts</code></span><span data-lang="go"><code>proposals/proposals.go</code></span></h3>
 <p>整个项目最重要的三个函数：</p>
 <ul>
-  <li><code>transition()</code>：状态迁移的唯一入口。它不是"先读状态、判断、再写"，而是一条 <code>UPDATE … WHERE id = ? AND status IN (允许的起点)</code>，用影响的行数判断成没成。两个进程同时批准同一条，数据库保证只有一个能成功。</li>
-  <li><code>approve()</code>：在一个事务里改状态并写发件箱。幂等键是"提案 id + 正文"的哈希：改写后的正文是另一条消息，得到另一个键；原文重发得到同一个键。</li>
-  <li><code>recoverInterrupted()</code>：启动时把卡在 <code>executing</code> 的提案退回 <code>pending</code>。</li>
+  <li><span data-lang="ts"><code>transition()</code></span><span data-lang="go"><code>Transition</code></span>：状态迁移的唯一入口。它不是"先读状态、判断、再写"，而是一条 <code>UPDATE … WHERE id = ? AND status IN (允许的起点)</code>，用影响的行数<span data-lang="ts"></span><span data-lang="go">（<code>RowsAffected</code>）</span>判断成没成。两个进程同时批准同一条，数据库保证只有一个能成功。</li>
+  <li><span data-lang="ts"><code>approve()</code></span><span data-lang="go"><code>Approve</code></span>：在一个事务里改状态并写发件箱。幂等键是"提案 id + 正文"的哈希：改写后的正文是另一条消息，得到另一个键；原文重发得到同一个键。</li>
+  <li><span data-lang="ts"><code>recoverInterrupted()</code></span><span data-lang="go"><code>RecoverInterrupted</code></span>：启动时把卡在 <code>executing</code> 的提案退回 <code>pending</code>。</li>
 </ul>
 <pre data-title="src/proposals.ts"><code class="lang-ts">
 import type { Database } from 'bun:sqlite';
@@ -790,7 +807,7 @@ func nullIfEmpty(s string) any {
 func ptr[T any](v T) *T { return &amp;v }
 </code></pre>
 
-<h3>第 4 步：发件箱与发送器 <code>src/outbox.ts</code></h3>
+<h3>第 4 步：发件箱与发送器 <span data-lang="ts"><code>src/outbox.ts</code></span><span data-lang="go"><code>outbox/outbox.go</code></span></h3>
 <p>发送器只做一件事：把排队的消息送出去，处理重试。注意每次成功都在一个事务里同时更新发件箱和提案状态。</p>
 <pre data-title="src/outbox.ts"><code class="lang-ts">
 import type { Database } from 'bun:sqlite';
@@ -969,7 +986,7 @@ func queued(ctx context.Context, db *sql.DB) ([]row, error) {
 </code></pre>
 
 <h3>第 5 步：模拟外部服务与真实发送器</h3>
-<p>测试用的 <code>FakeMessageApi</code> 实现了"按幂等键去重"，还能模拟两种最难缠的故障：前几次直接失败；以及"其实发出去了，但响应在路上丢了"。后者是分布式系统里最经典的陷阱：你以为失败了，重试一次，对方就收到两条。</p>
+<p>测试用的 <span data-lang="ts"><code>FakeMessageApi</code></span><span data-lang="go"><code>FakeMessageAPI</code></span> 实现了"按幂等键去重"，还能模拟两种最难缠的故障：前几次直接失败；以及"其实发出去了，但响应在路上丢了"。后者是分布式系统里最经典的陷阱：你以为失败了，重试一次，对方就收到两条。</p>
 <pre data-title="src/fake-message-api.ts"><code class="lang-ts">
 import type { Sender } from './outbox';
 
@@ -1055,7 +1072,7 @@ func (a *FakeMessageAPI) Delivered() []DeliveredMessage {
 	return append([]DeliveredMessage(nil), a.delivered...)
 }
 </code></pre>
-<p>命令行默认用 <code>JsonlSender</code> 把消息写进本地文件；设置了 <code>SEND_WEBHOOK_URL</code> 就改用 <code>WebhookSender</code>，幂等键放在 <code>Idempotency-Key</code> 请求头里——这是支付等行业通行的做法，接收方按这个头去重。</p>
+<p>命令行默认用 <span data-lang="ts"><code>JsonlSender</code></span><span data-lang="go"><code>JSONLSender</code></span> 把消息写进本地文件；设置了 <code>SEND_WEBHOOK_URL</code> 就改用 <code>WebhookSender</code>，幂等键放在 <code>Idempotency-Key</code> 请求头里——这是支付等行业通行的做法，接收方按这个头去重。</p>
 <pre data-title="src/senders.ts"><code class="lang-ts">
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import type { Sender } from './outbox';
@@ -1187,7 +1204,7 @@ func (s WebhookSender) Send(ctx context.Context, msg Message) (string, error) {
 }
 </code></pre>
 
-<h3>第 6 步：策略层 <code>src/policy.ts</code></h3>
+<h3>第 6 步：策略层 <span data-lang="ts"><code>src/policy.ts</code></span><span data-lang="go"><code>policy/policy.go</code></span></h3>
 <p>策略决定一条新提案是"等人批准"还是"可以自动批准"。默认值是最保守的：所有对象都要审批。自动批准必须按对象显式开启，并且每条护栏都要通过；任何一条不过，就退回人工审批，同时把原因写下来。</p>
 <pre data-title="src/policy.ts"><code class="lang-ts">
 import type { Database } from 'bun:sqlite';
@@ -1356,7 +1373,7 @@ func (q QuietHours) contains(h int) bool {
 </code></pre>
 <div class="callout warn"><b>护栏不是安全边界</b><p>敏感词、置信度、频率上限能挡住"明显不该自动发"的情况，但挡不住精心构造的提示注入。真正的边界是：自动批准只对低风险的对象和动作开放，并且发出后能撤回、能追责（第 8、9 章）。</p></div>
 
-<h3>第 7 步：命令行 <code>src/cli.ts</code></h3>
+<h3>第 7 步：命令行 <span data-lang="ts"><code>src/cli.ts</code></span><span data-lang="go"><code>cmd/cli/main.go</code></span></h3>
 <p><code>triage</code> 命令把 P2 的结果接进来：需要追问的生成追问提案，需要回复的生成回复提案，交给策略层决定是否自动批准。每次启动先做崩溃恢复。</p>
 <pre data-title="src/cli.ts"><code class="lang-ts">
 import { parseArgs } from 'node:util';
@@ -2017,8 +2034,8 @@ func TestPolicyHourlyCapFallsBackToHuman(t *testing.T) {
 
 <h2>7 · 验收标准</h2>
 <ul class="checklist">
-  <li><code>bun test</code> 全部通过</li>
-  <li>用真实模型跑 <code>bun run cli triage tickets.json</code>，生成的提案状态都是 pending（默认策略）</li>
+  <li><span data-lang="ts"><code>bun test</code></span><span data-lang="go"><code>go test ./...</code></span> 全部通过</li>
+  <li>用真实模型跑 <span data-lang="ts"><code>bun run cli triage tickets.json</code></span><span data-lang="go"><code>go run ./cmd/cli triage tickets.json</code></span>，生成的提案状态都是 pending（默认策略）</li>
   <li>改写后批准、发送，<code>sent.jsonl</code> 里是改写后的正文，且只有一行</li>
   <li>手动把一条提案改成 executing 再运行任意命令，能看到恢复提示，提案回到 pending</li>
   <li>能画出状态机，并说清每条箭头由谁、在什么条件下触发</li>
@@ -2030,7 +2047,7 @@ func TestPolicyHourlyCapFallsBackToHuman(t *testing.T) {
   <li><strong>后台发送器</strong>：写一个常驻进程，每隔几秒 drain 一次发件箱，并处理 SIGTERM——退出前等正在发的那条完成。</li>
   <li><strong>放权建议</strong>：统计某个对象最近 30 条提案的"原样批准率"，超过阈值时生成一条"要不要对他开启自动批准"的设置提案——它本身也要审批。</li>
   <li><strong>草稿被取代</strong>：同一张工单有了新消息、生成新草稿时，旧的 pending 提案自动作废。</li>
-  <li><strong>审批卡片</strong>：把审批入口从命令行换成一个本地网页或你常用的聊天工具的交互卡片，后端仍然只调用 <code>approve()</code>、<code>reject()</code>。</li>
+  <li><strong>审批卡片</strong>：把审批入口从命令行换成一个本地网页或你常用的聊天工具的交互卡片，后端仍然只调用 <span data-lang="ts"><code>approve()</code>、<code>reject()</code></span><span data-lang="go"><code>proposals.Approve</code>、<code>proposals.Reject</code></span>。</li>
 </ol>
 
 <h2>9 · 常见坑</h2>
@@ -2058,7 +2075,8 @@ func TestPolicyHourlyCapFallsBackToHuman(t *testing.T) {
   <li><a href="https://arxiv.org/abs/2506.12469" target="_blank" rel="noopener">Levels of Autonomy for AI Agents</a> <span class="src">Feng, McDonald, Zhang · 2025 · L4 审批者：只批有后果的动作</span></li>
   <li><a href="https://ai.meta.com/blog/practical-ai-agent-security/" target="_blank" rel="noopener">Agents Rule of Two</a> <span class="src">Meta · 2025-10-31 · 发送前经人批准草稿的邮件助理示例</span></li>
   <li><a href="https://openai.github.io/openai-agents-js/guides/human-in-the-loop/" target="_blank" rel="noopener">Human-in-the-loop（OpenAI Agents SDK）</a> <span class="src">工具级审批、中断与恢复的另一种实现</span></li>
-  <li><a href="https://bun.sh/docs/api/sqlite" target="_blank" rel="noopener">bun:sqlite</a> <span class="src">Bun · 事务、预编译语句、changes</span></li>
+  <li data-lang="ts"><a href="https://bun.sh/docs/api/sqlite" target="_blank" rel="noopener">bun:sqlite</a> <span class="src">Bun · 事务、预编译语句、changes</span></li>
+  <li data-lang="go"><a href="https://pkg.go.dev/modernc.org/sqlite" target="_blank" rel="noopener">modernc.org/sqlite</a> <span class="src">纯 Go 的 SQLite 驱动 · 连接串里的 _pragma 与 _txlock 参数</span></li>
 </ul>
 </article>
 <script>

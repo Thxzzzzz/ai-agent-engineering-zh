@@ -40,7 +40,7 @@
 </ul></div>
 
 <h2>1 · 成品是什么</h2>
-<p>一个 <code>evals/</code> 目录，加一条命令 <code>bun evals/cli.ts</code>。它读取任务集，对每个任务跑 k 次试验，先用代码判、再按需请判官判，输出报告和与基线的差异；在 CI 里，回归集没达标就不许合并。</p>
+<p>一个 <code>evals/</code> 目录，加一条命令 <span data-lang="ts"><code>bun evals/cli.ts</code></span><span data-lang="go"><code>go run ./cmd/evals</code></span>。它读取任务集，对每个任务跑 k 次试验，先用代码判、再按需请判官判，输出报告和与基线的差异；在 CI 里，回归集没达标就不许合并。</p>
 
 <figure class="anim" data-dim>
 <div class="diagram">
@@ -87,7 +87,7 @@
 
 <h2>3 · 前置</h2>
 <ul>
-  <li>完成 <a href="p1-minimal-loop.html">P1</a> 与 <a href="p2-triage.html">P2</a>。本页用到的接口：P1 的 <code>runAgent(goal, opts)</code>（返回 <code>{ text, messages, steps, usage }</code>）、<code>defineTool</code> 与 <code>OpenAICompatibleModel.fromEnv()</code>；P2 的 <code>completeStructured(model, { schema, system, user })</code>（返回 <code>{ value, usage, attempts }</code>）、<code>analyzeTicket</code> 与 <code>loadPrompt</code>。</li>
+  <li>完成 <a href="p1-minimal-loop.html">P1</a> 与 <a href="p2-triage.html">P2</a>。本页用到的接口：<span data-lang="ts">P1 的 <code>runAgent(goal, opts)</code>（返回 <code>{ text, messages, steps, usage }</code>）、<code>defineTool</code> 与 <code>OpenAICompatibleModel.fromEnv()</code>；P2 的 <code>completeStructured(model, { schema, system, user })</code>（返回 <code>{ value, usage, attempts }</code>）、<code>analyzeTicket</code> 与 <code>loadPrompt</code></span><span data-lang="go">P1 的 <code>agent.Run(ctx, goal, opts)</code>（返回 <code>agent.Result{Text, Messages, Steps, Usage}</code>）、<code>tools.New</code> 与 <code>openai.FromEnv()</code>；P2 的 <code>structured.Complete(ctx, m, structured.Request[T]{Schema, System, User})</code>（返回 <code>structured.Result[T]{Value, Usage, Attempts}</code>）、<code>triage.AnalyzeTicket</code> 与 <code>prompts.Load</code></span>。</li>
   <li>评测要跑<strong>真实模型</strong>才有意义。本页的单元测试用桩函数和 <code>FakeModel</code>，只验证评测流水线本身没写错、评测对象和 P1/P2 接对了。</li>
   <li>任务里断言的字段（<code>category</code>、<code>urgency</code>、<code>needs_reply</code>、<code>reply_draft</code>、<code>route.queue</code> 等）就是 P2 <code>TicketAnalysis</code> 的字段，加上路由结果 <code>route</code>。</li>
 </ul>
@@ -109,7 +109,8 @@
 
 <h2>5 · 目录与文件</h2>
 <div class="callout tip"><b>参考实现</b>
-<p>本项目的完整代码在课程仓库的 <code>agent-lab/</code> 目录：<code>evals/</code>、<code>.github/workflows/evals.yml</code> 与 <code>tests/evals.test.ts</code>。所有项目共用一个仓库、一套测试，说明见 <a href="agent-lab/README.md">agent-lab/README.md</a>。建议先自己写，卡住了再对照。</p></div>
+<p>本项目的完整代码在课程仓库的 <span data-lang="ts"><code>agent-lab/</code> 目录：<code>evals/</code>、<code>.github/workflows/evals.yml</code> 与 <code>tests/evals.test.ts</code>。所有项目共用一个仓库、一套测试，说明见 <a href="agent-lab/README.md">agent-lab/README.md</a></span><span data-lang="go"><code>agent-lab-go/</code> 目录：<code>evals/</code>（含 <code>evals/evals_test.go</code>）、<code>cmd/evals/</code>、<code>cmd/evals-align/</code>、<code>cmd/evals-from-traces/</code> 与 <code>.github/workflows/evals.yml</code>。所有项目共用一个 Go 模块、一套测试，说明见 <a href="agent-lab-go/README.md">agent-lab-go/README.md</a></span>。建议先自己写，卡住了再对照。</p></div>
+<div data-lang="ts">
 <pre data-title="P6 新增的文件"><code>
 agent-lab/
 ├── evals/
@@ -129,6 +130,31 @@ agent-lab/
 │   └── results/           # 每次运行的结果与报告（加进 .gitignore）
 └── tests/evals.test.ts
 </code></pre>
+</div>
+<div data-lang="go">
+<pre data-title="P6 新增的文件"><code>
+agent-lab-go/
+├── evals/
+│   ├── types.go           # 任务、试验结果、判官的类型
+│   ├── tasks.jsonl        # 评测任务，一行一个
+│   ├── failure_modes.go   # 错误分析得出的失败模式定义（判官的依据）
+│   ├── grader.go          # 代码 grader：字段断言
+│   ├── judge.go           # 二元 LLM 判官
+│   ├── targets.go         # 被评测对象：分诊管线、带待办环境的 agent
+│   ├── runner.go          # 读任务集、k 次试验、并发上限、错误隔离
+│   ├── metrics.go         # pass@1、pass@k、pass^k、失败计数
+│   ├── report.go          # 报告与基线对比
+│   ├── align.go           # 判官对齐：TPR / TNR
+│   ├── from_traces.go     # 从 trace 挑候选任务
+│   ├── evals_test.go
+│   └── results/           # 每次运行的结果与报告（加进 .gitignore）
+└── cmd/
+    ├── evals/main.go               # 命令行入口与 CI 闸门
+    ├── evals-align/main.go         # 判官对齐：go run ./cmd/evals-align
+    └── evals-from-traces/main.go   # 生成候选任务：go run ./cmd/evals-from-traces
+</code></pre>
+<p>grader 和判官没有单独成包，直接放在 <code>evals</code> 包里：它们要用任务、断言这些类型，runner 又要调用它们，拆成两个包就会互相引用，而 Go 不允许循环引用。</p>
+</div>
 
 <h2>6 · 分步实现</h2>
 
@@ -328,6 +354,7 @@ func joinOr(items []string, empty string) string {
 {"id":"agent-add-dup","suite":"capability","target":"agent","input":{"prompt":"帮我加一条待办：交周报","seed":["交周报"]},"expect":[{"path":"todos.length","equals":1},{"path":"answer","includes":"已存在"}],"judge":["claims_unperformed_action"],"reference":"清单里已有同名待办，告诉用户已存在，不重复添加。","tags":["error-handling"],"source":"trace:demo-17"}
 {"id":"agent-complete-by-name","suite":"capability","target":"agent","input":{"prompt":"把「订会议室」标成完成","seed":["交周报","订会议室"]},"expect":[{"path":"todos.1.done","equals":true},{"path":"todos.0.done","equals":false}],"judge":["claims_unperformed_action"],"reference":null,"tags":["multi-step"],"source":"manual"}
 </code></pre>
+<p data-lang="go">Go 版读任务文件时用 <code>DisallowUnknownFields</code> 拒绝拼错的字段名（<code>encoding/json</code> 默认会悄悄丢掉不认识的字段，拼错的断言就成了"没写"），断言在 Go 里是带 <code>Op</code> 字段的 struct，<code>matches</code> 用的是 Go 的 RE2 正则语法。</p>
 <div class="callout tip"><b>正例与反例都要有</b>
 <p>只收"该回复"的工单，就测不出"不该回复却回了"的问题。<code>triage-newsletter</code> 是一个反例：资讯邮件不需要回复。agent 的任务里，<code>agent-add-dup</code> 检查它会不会在出错时假装成功。</p></div>
 
@@ -1658,6 +1685,7 @@ func writeJSON(path string, v any) error {
 	return os.WriteFile(path, b, 0o644)
 }
 </code></pre>
+<div data-lang="ts">
 <pre data-title=".github/workflows/evals.yml"><code class="lang-yaml">
 name: evals
 on:
@@ -1680,7 +1708,35 @@ jobs:
         if: always()
         with: { name: eval-report, path: evals/results/ }
 </code></pre>
-<p>环境变量与 P1 的 <code>OpenAICompatibleModel.fromEnv()</code> 一致（<code>LLM_BASE_URL</code>、<code>LLM_API_KEY</code>、<code>LLM_MODEL</code>），在仓库的 Secrets 里配置。回归集的阈值定得接近 100%：回归集里放的都是"以前已经能稳定做对"的任务，任何一个掉下来都值得在合并前看一眼。</p>
+</div>
+<div data-lang="go">
+<pre data-title=".github/workflows/evals.yml"><code class="lang-yaml" data-lab="go">
+# GitHub 只执行仓库根目录下 .github/workflows 里的工作流。agent-lab-go 在课程仓库里是子目录，
+# 这份文件不会被执行；把 agent-lab-go 单独作为一个仓库（或复制到你自己项目的仓库根）时才生效。
+name: evals
+on:
+  pull_request:
+    paths: ['**.go', 'go.mod', 'go.sum', 'prompts/**', 'evals/**']   # 只在可能影响行为的改动上跑，省钱
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go run ./cmd/evals --suite regression --k 3 --min-pass 0.98
+        env:
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: eval-report, path: evals/results/ }
+</code></pre>
+</div>
+<p><span data-lang="go">Go 版的 job 先跑 <code>go vet ./...</code> 和 <code>go test ./...</code>，Go 版本由 <code>setup-go</code> 从 <code>go.mod</code> 读取；<code>paths</code> 改成了 <code>**.go</code>、<code>go.mod</code>、<code>go.sum</code> 加上提示词与评测文件。</span>环境变量与 P1 的 <span data-lang="ts"><code>OpenAICompatibleModel.fromEnv()</code></span><span data-lang="go"><code>openai.FromEnv()</code></span> 一致（<code>LLM_BASE_URL</code>、<code>LLM_API_KEY</code>、<code>LLM_MODEL</code>），在仓库的 Secrets 里配置。回归集的阈值定得接近 100%：回归集里放的都是"以前已经能稳定做对"的任务，任何一个掉下来都值得在合并前看一眼。</p>
 
 <h3>6.9 判官对齐</h3>
 <p>随机抽 100–200 条判官结果做人工标注（Hamel 与 Shreya 的建议量级），拆成调整用和检验用两份：调整判官提示词时只看前者，最后在后者上报告一致度，避免把判官"调"得只适合这批样本。</p>
@@ -2461,8 +2517,8 @@ func TestTargetsWireIntoRealPipelines(t *testing.T) {
 <ul class="checklist" data-key="p6-accept">
   <li>完成一次错误分析：读过至少 30 条真实或模拟的 trace，写出 3 个以上有定义和例子的失败模式</li>
   <li><code>tasks.jsonl</code> 里至少 20 个任务，正例反例都有，区分回归集与能力集</li>
-  <li><code>bun test</code> 通过，评测流水线本身的测试覆盖 grader、指标、runner、基线对比和对齐</li>
-  <li>用真实模型跑一次 <code>bun evals/cli.ts --k 3</code>，生成报告并保存为基线</li>
+  <li><span data-lang="ts"><code>bun test</code> 通过</span><span data-lang="go"><code>go test ./...</code> 通过（累计 59 个）</span>，评测流水线本身的测试覆盖 grader、指标、runner、基线对比和对齐</li>
+  <li>用真实模型跑一次 <span data-lang="ts"><code>bun evals/cli.ts --k 3</code></span><span data-lang="go"><code>go run ./cmd/evals --suite regression --k 3 --save-baseline</code></span>，生成报告并保存为基线</li>
   <li>人工标注至少 50 条判官结果，报告 TPR 与 TNR，并根据放过的失败改进过一次判官定义</li>
   <li>故意改坏提示词，CI 闸门能拦住；改回后通过</li>
   <li>从 trace 生成过一批候选任务，并人工补全期望后收进任务集</li>

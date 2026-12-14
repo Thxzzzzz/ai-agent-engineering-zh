@@ -25,12 +25,12 @@
 <div class="eyebrow">跟练项目 · P1</div>
 <h1>P1 · 100 行写一个 Agent</h1>
 <p class="lead">不用框架，从零写出一个真正的 agent：模型在循环里调用工具，工具出错时它能自己改正，超过步数会停，按 Ctrl+C 能叫停。核心循环不到 100 行，但它就是后面所有项目的地基。</p>
-<div class="meta"><span>约 90 分钟</span><span>前置：第 1、3、4 章</span><span>产出：src/ 下 6 个文件 + 8 个测试</span></div>
+<div class="meta"><span>约 90 分钟</span><span>前置：第 1、3、4 章</span><span>产出：<span data-lang="ts">src/ 下 6 个文件</span><span data-lang="go">7 个 Go 文件</span> + 8 个测试</span></div>
 
 <div class="goals"><b>做完你能</b>
 <ul>
   <li>说清 agent loop 里每一行代码在防什么：步数上限、错误回灌、tool_call 与 tool 结果一一对应、叫停</li>
-  <li>用 zod 定义工具：同一份 schema 既给模型看（JSON Schema），又在执行前校验参数</li>
+  <li><span data-lang="ts">用 zod 定义工具</span><span data-lang="go">用 struct 定义工具参数</span>：同一份 schema 既给模型看（JSON Schema），又在执行前校验参数</li>
   <li>用假模型为 agent 写确定性的单元测试</li>
   <li>写一个 OpenAI 兼容接口的适配器，把厂商差异挡在一个文件里</li>
 </ul></div>
@@ -48,31 +48,32 @@
 <h2>2 · 练到的能力</h2>
 <table>
 <tr><th>能力</th><th>落在哪个文件</th><th>理论在哪</th></tr>
-<tr><td>Agent loop 与停止条件</td><td><code>src/loop.ts</code></td><td><a href="ch01-what-is-agent.html">第 1 章</a>、<a href="ch04-agent-loop.html">第 4 章</a></td></tr>
-<tr><td>工具定义、JSON Schema、参数校验</td><td><code>src/tools.ts</code></td><td><a href="ch03-structured-tools.html">第 3 章</a></td></tr>
-<tr><td>错误回灌与自我修正</td><td><code>src/loop.ts</code> 的 <code>executeTool</code></td><td><a href="ch04-agent-loop.html">第 4 章</a></td></tr>
-<tr><td>工具的安全边界（路径穿越、不用 eval）</td><td><code>src/tools.ts</code></td><td><a href="ch09-security.html">第 9 章</a></td></tr>
-<tr><td>厂商适配与用量统计</td><td><code>src/models/openai-compatible.ts</code></td><td><a href="ch02-llm-fundamentals.html">第 2 章</a></td></tr>
+<tr><td>Agent loop 与停止条件</td><td><span data-lang="ts"><code>src/loop.ts</code></span><span data-lang="go"><code>agent/loop.go</code></span></td><td><a href="ch01-what-is-agent.html">第 1 章</a>、<a href="ch04-agent-loop.html">第 4 章</a></td></tr>
+<tr><td>工具定义、JSON Schema、参数校验</td><td><span data-lang="ts"><code>src/tools.ts</code></span><span data-lang="go"><code>tools/tools.go</code>、<code>schema/schema.go</code></span></td><td><a href="ch03-structured-tools.html">第 3 章</a></td></tr>
+<tr><td>错误回灌与自我修正</td><td><span data-lang="ts"><code>src/loop.ts</code></span><span data-lang="go"><code>agent/loop.go</code></span> 的 <code>executeTool</code></td><td><a href="ch04-agent-loop.html">第 4 章</a></td></tr>
+<tr><td>工具的安全边界（路径穿越、不用 eval）</td><td><span data-lang="ts"><code>src/tools.ts</code></span><span data-lang="go"><code>tools/tools.go</code></span></td><td><a href="ch09-security.html">第 9 章</a></td></tr>
+<tr><td>厂商适配与用量统计</td><td><span data-lang="ts"><code>src/models/openai-compatible.ts</code></span><span data-lang="go"><code>model/openai/compatible.go</code></span></td><td><a href="ch02-llm-fundamentals.html">第 2 章</a></td></tr>
 </table>
 
 <h2>3 · 前置</h2>
 <ul>
-  <li>按<a href="projects.html">项目总览</a>的"环境准备"建好 <code>agent-lab</code> 仓库（Bun、zod、tsconfig）。</li>
+  <li>按<a href="projects.html">项目总览</a>的"环境准备"建好 <span data-lang="ts"><code>agent-lab</code> 仓库（Bun、zod、tsconfig）</span><span data-lang="go"><code>agent-lab-go</code> 仓库（Go 1.24+、<code>go.mod</code>、jsonschema-go）</span>。</li>
   <li>读过第 4 章，知道消息列表里 <code>assistant</code> 的 tool_call 和 <code>tool</code> 结果是怎么配对的。</li>
 </ul>
 
 <h2>4 · 文件一览</h2>
 <div class="callout tip"><b>参考实现</b>
-<p>本项目的完整代码在课程仓库的 <code>agent-lab/</code> 目录：<code>src/model.ts</code>、<code>src/fake-model.ts</code>、<code>src/tools.ts</code>、<code>src/loop.ts</code>、<code>src/models/openai-compatible.ts</code>、<code>src/main.ts</code> 与 <code>tests/loop.test.ts</code>。所有项目共用一个仓库、一套测试，说明见 <a href="agent-lab/README.md">agent-lab/README.md</a>。建议先自己写，卡住了再对照。</p></div>
+<p data-lang="ts">本项目的完整代码在课程仓库的 <code>agent-lab/</code> 目录：<code>src/model.ts</code>、<code>src/fake-model.ts</code>、<code>src/tools.ts</code>、<code>src/loop.ts</code>、<code>src/models/openai-compatible.ts</code>、<code>src/main.ts</code> 与 <code>tests/loop.test.ts</code>。所有项目共用一个仓库、一套测试，说明见 <a href="agent-lab/README.md">agent-lab/README.md</a>。建议先自己写，卡住了再对照。</p>
+<p data-lang="go">本项目的完整代码在课程仓库的 <code>agent-lab-go/</code> 目录：<code>model/model.go</code>、<code>model/fake.go</code>、<code>schema/schema.go</code>、<code>tools/tools.go</code>、<code>agent/loop.go</code>、<code>model/openai/compatible.go</code>、<code>cmd/agent/main.go</code> 与 <code>agent/loop_test.go</code>。所有项目共用一个模块、一套测试，说明见 <a href="agent-lab-go/README.md">agent-lab-go/README.md</a>。建议先自己写，卡住了再对照。</p></div>
 <figure>
 <div class="diagram">
 <svg viewBox="0 0 720 230" width="720" role="img" aria-label="P1 文件依赖关系">
-  <rect class="box g" x="20" y="20" width="150" height="56" rx="10"/><text class="tb" x="95" y="45" text-anchor="middle">main.ts</text><text class="ts" x="95" y="64" text-anchor="middle">命令行入口</text>
-  <rect class="box a" x="285" y="20" width="150" height="56" rx="10"/><text class="tb" x="360" y="45" text-anchor="middle">loop.ts</text><text class="ts" x="360" y="64" text-anchor="middle">runAgent</text>
-  <rect class="box b" x="550" y="20" width="150" height="56" rx="10"/><text class="tb" x="625" y="45" text-anchor="middle">tools.ts</text><text class="ts" x="625" y="64" text-anchor="middle">3 个工具 + toSpec</text>
-  <rect class="box m" x="285" y="150" width="150" height="56" rx="10"/><text class="tb" x="360" y="175" text-anchor="middle">model.ts</text><text class="ts" x="360" y="194" text-anchor="middle">类型与 Model 接口</text>
-  <rect class="box w" x="20" y="150" width="190" height="56" rx="10"/><text class="tb" x="115" y="175" text-anchor="middle">openai-compatible.ts</text><text class="ts" x="115" y="194" text-anchor="middle">真实模型（生产）</text>
-  <rect class="box v" x="510" y="150" width="190" height="56" rx="10"/><text class="tb" x="605" y="175" text-anchor="middle">fake-model.ts</text><text class="ts" x="605" y="194" text-anchor="middle">假模型（测试）</text>
+  <rect class="box g" x="20" y="20" width="150" height="56" rx="10"/><text class="tb" x="95" y="45" text-anchor="middle" data-lang="ts">main.ts</text><text class="tb" x="95" y="45" text-anchor="middle" data-lang="go">cmd/agent/main.go</text><text class="ts" x="95" y="64" text-anchor="middle">命令行入口</text>
+  <rect class="box a" x="285" y="20" width="150" height="56" rx="10"/><text class="tb" x="360" y="45" text-anchor="middle" data-lang="ts">loop.ts</text><text class="tb" x="360" y="45" text-anchor="middle" data-lang="go">agent/loop.go</text><text class="ts" x="360" y="64" text-anchor="middle" data-lang="ts">runAgent</text><text class="ts" x="360" y="64" text-anchor="middle" data-lang="go">agent.Run</text>
+  <rect class="box b" x="550" y="20" width="150" height="56" rx="10"/><text class="tb" x="625" y="45" text-anchor="middle" data-lang="ts">tools.ts</text><text class="tb" x="625" y="45" text-anchor="middle" data-lang="go">tools/tools.go</text><text class="ts" x="625" y="64" text-anchor="middle" data-lang="ts">3 个工具 + toSpec</text><text class="ts" x="625" y="64" text-anchor="middle" data-lang="go">3 个工具 + Spec</text>
+  <rect class="box m" x="285" y="150" width="150" height="56" rx="10"/><text class="tb" x="360" y="175" text-anchor="middle" data-lang="ts">model.ts</text><text class="tb" x="360" y="175" text-anchor="middle" data-lang="go">model/model.go</text><text class="ts" x="360" y="194" text-anchor="middle">类型与 Model 接口</text>
+  <rect class="box w" x="20" y="150" width="190" height="56" rx="10"/><text class="tb" x="115" y="175" text-anchor="middle" data-lang="ts">openai-compatible.ts</text><text class="tb" x="115" y="175" text-anchor="middle" data-lang="go">openai/compatible.go</text><text class="ts" x="115" y="194" text-anchor="middle">真实模型（生产）</text>
+  <rect class="box v" x="510" y="150" width="190" height="56" rx="10"/><text class="tb" x="605" y="175" text-anchor="middle" data-lang="ts">fake-model.ts</text><text class="tb" x="605" y="175" text-anchor="middle" data-lang="go">model/fake.go</text><text class="ts" x="605" y="194" text-anchor="middle">假模型（测试）</text>
   <path class="line" d="M170 48 H285" marker-end="url(#arr)"/>
   <path class="line" d="M435 48 H550" marker-end="url(#arr)"/>
   <path class="line" d="M360 76 V150" marker-end="url(#arr)"/>
@@ -83,13 +84,13 @@
   <text class="ts" x="472" y="170" text-anchor="middle">实现</text>
 </svg>
 </div>
-<figcaption>loop.ts 只依赖 Model 接口，不知道对面是真模型还是假模型。这条依赖方向是"能离线测试"的前提。</figcaption>
+<figcaption><span data-lang="ts">loop.ts</span><span data-lang="go">agent/loop.go</span> 只依赖 Model 接口，不知道对面是真模型还是假模型。这条依赖方向是"能离线测试"的前提。</figcaption>
 </figure>
 
 <h2>5 · 分步实现</h2>
 
-<h3>第 1 步：模型契约 <code>src/model.ts</code></h3>
-<p>先定义整个 agent-lab 唯一依赖的模型接口。它刻意做得很小：一次 <code>generate</code> 收消息列表和工具定义，回文本、工具调用、用量和停止原因。各家 API 的差异都留在适配器里，后面所有项目只认这几个类型。</p>
+<h3>第 1 步：模型契约 <span data-lang="ts"><code>src/model.ts</code></span><span data-lang="go"><code>model/model.go</code></span></h3>
+<p>先定义整个 <span data-lang="ts">agent-lab</span><span data-lang="go">agent-lab-go</span> 唯一依赖的模型接口。它刻意做得很小：一次 <span data-lang="ts"><code>generate</code></span><span data-lang="go"><code>Generate</code></span> 收消息列表和工具定义，回文本、工具调用、用量和停止原因。各家 API 的差异都留在适配器里，后面所有项目只认这几个类型。</p>
 <pre data-title="src/model.ts"><code class="lang-ts">
 // 模型层的最小契约：整个 agent-lab 只依赖这几个类型，换厂商只换适配器。
 export type ToolCall = { id: string; name: string; args: unknown };
@@ -202,10 +203,10 @@ type Model interface {
 	Generate(ctx context.Context, req GenerateRequest) (GenerateResult, error)
 }
 </code></pre>
-<div class="callout note"><b>为什么 <code>stopReason</code> 要单列出来</b><p>"模型没调用工具"有四种完全不同的含义：正常答完（<code>end</code>）、话说到一半被截断（<code>max_tokens</code>）、拒绝回答（<code>refusal</code>），以及还要继续调工具（<code>tool_use</code>）。把截断和拒答当成正常答案返回，是新手 agent 最常见的静默错误。</p></div>
+<div class="callout note"><b>为什么 <span data-lang="ts"><code>stopReason</code></span><span data-lang="go"><code>StopReason</code></span> 要单列出来</b><p>"模型没调用工具"有四种完全不同的含义：正常答完（<code>end</code>）、话说到一半被截断（<code>max_tokens</code>）、拒绝回答（<code>refusal</code>），以及还要继续调工具（<code>tool_use</code>）。把截断和拒答当成正常答案返回，是新手 agent 最常见的静默错误。</p></div>
 
-<h3>第 2 步：假模型 <code>src/fake-model.ts</code></h3>
-<p>剧本里每一步可以是固定回复，也可以是函数——函数能读到这一轮的请求，用来模拟"看到某个工具结果后再决定怎么回"。剧本用完了还被调用就报错：多调一次模型本身就是 bug。</p>
+<h3>第 2 步：假模型 <span data-lang="ts"><code>src/fake-model.ts</code></span><span data-lang="go"><code>model/fake.go</code></span></h3>
+<p><span data-lang="ts">剧本里每一步可以是固定回复，也可以是函数——函数能读到这一轮的请求，</span><span data-lang="go">剧本里每一步是一个函数，固定回复用 <code>model.Reply</code> 包一下；函数能读到这一轮的请求，</span>用来模拟"看到某个工具结果后再决定怎么回"。剧本用完了还被调用就报错：多调一次模型本身就是 bug。</p>
 <pre data-title="src/fake-model.ts"><code class="lang-ts">
 import type { GenerateRequest, GenerateResult, Model, ToolCall } from './model';
 
@@ -333,8 +334,94 @@ func Call(id, name string, args any) ToolCall {
 }
 </code></pre>
 
-<h3>第 3 步：工具 <code>src/tools.ts</code></h3>
-<p>一个工具 = 名字 + 给模型看的说明 + 参数 schema + 执行函数。用 zod 写 schema 的好处是一份定义两种用途：<code>z.toJSONSchema</code> 转成 JSON Schema 发给模型，执行前再用同一份 schema 校验模型给的参数。</p>
+<h3>第 3 步：工具 <span data-lang="ts"><code>src/tools.ts</code></span><span data-lang="go"><code>schema/schema.go</code>、<code>tools/tools.go</code></span></h3>
+<p data-lang="ts">一个工具 = 名字 + 给模型看的说明 + 参数 schema + 执行函数。用 zod 写 schema 的好处是一份定义两种用途：<code>z.toJSONSchema</code> 转成 JSON Schema 发给模型，执行前再用同一份 schema 校验模型给的参数。</p>
+<div data-lang="go">
+<p>一个工具 = 名字 + 给模型看的说明 + 参数 schema + 执行函数。参数用一个 struct 描述：<code>json</code> 标签定字段名，<code>jsonschema</code> 标签写字段说明。先写一个小包 <code>schema</code>，借 <code>github.com/google/jsonschema-go</code> 让一份定义两种用途：<code>schema.For</code> 从 struct 推导出 JSON Schema 发给模型，执行前 <code>Parse</code> 再用同一份 schema 校验模型给的参数（<code>json.RawMessage</code>，校验前不可信），通过了才解码成 struct。Go 类型表达不了的约束（枚举、取值范围）在 <code>For</code> 的回调里补上，P2 会用到。</p>
+<pre data-title="schema/schema.go"><code class="lang-go">
+// Package schema 让一份 Go 类型同时承担两种用途：推导成 JSON Schema 发给模型，再用同一份 schema 校验模型给回的值。
+// 它在 Go 里扮演 TS 版 zod 的角色；推导与校验用 MCP Go SDK 也在用的 github.com/google/jsonschema-go。
+package schema
+
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/google/jsonschema-go/jsonschema"
+)
+
+// Schema 绑定一个 Go 类型 T 和它的 JSON Schema。
+type Schema[T any] struct {
+	def      *jsonschema.Schema
+	resolved *jsonschema.Resolved
+}
+
+// For 从 T 的字段推导 JSON Schema：json 标签定名字，jsonschema 标签写字段说明（它会发给模型，和提示词一样重要）。
+// 推导出的 schema 字段全部必填、不允许多余字段，兼容各家 strict 模式；"可以没有"用指针类型，推导成 null | 类型。
+// Go 类型表达不了的约束（枚举、取值范围）在 edit 里补上。schema 写错是程序错误，直接 panic。
+func For[T any](edit func(s *jsonschema.Schema)) *Schema[T] {
+	def, err := jsonschema.For[T](nil)
+	if err != nil {
+		panic(fmt.Sprintf("推导 JSON Schema 失败：%v", err))
+	}
+	arraysNotNull(def)
+	if edit != nil {
+		edit(def)
+	}
+	resolved, err := def.Resolve(nil)
+	if err != nil {
+		panic(fmt.Sprintf("JSON Schema 不合法：%v", err))
+	}
+	return &amp;Schema[T]{def: def, resolved: resolved}
+}
+
+// JSON 返回发给模型的 JSON Schema。
+func (s *Schema[T]) JSON() map[string]any {
+	raw, err := json.Marshal(s.def)
+	if err != nil {
+		panic(fmt.Sprintf("JSON Schema 无法编码：%v", err))
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &amp;m); err != nil {
+		panic(fmt.Sprintf("JSON Schema 无法解码：%v", err))
+	}
+	return m
+}
+
+// Parse 先按 schema 校验，通过了才解码成 T。raw 来自模型，可能不是 JSON、不是对象、缺字段、多字段或取值不对；
+// 错误信息里带着出错的字段路径，原样回灌给模型就能让它自己修正。
+func (s *Schema[T]) Parse(raw json.RawMessage) (T, error) {
+	var zero T
+	var instance any
+	if err := json.Unmarshal(raw, &amp;instance); err != nil {
+		return zero, fmt.Errorf("不是合法的 JSON：%w", err)
+	}
+	if err := s.resolved.Validate(instance); err != nil {
+		return zero, err
+	}
+	var v T
+	if err := json.Unmarshal(raw, &amp;v); err != nil {
+		return zero, err
+	}
+	return v, nil
+}
+
+// Go 的切片可以是 nil，所以推导结果是 null | array。我们要求模型总给数组（没有就给空数组），改回 array。
+func arraysNotNull(s *jsonschema.Schema) {
+	if s == nil {
+		return
+	}
+	if len(s.Types) == 2 &amp;&amp; s.Types[0] == "null" &amp;&amp; s.Types[1] == "array" {
+		s.Types, s.Type = nil, "array"
+	}
+	arraysNotNull(s.Items)
+	for _, p := range s.Properties {
+		arraysNotNull(p)
+	}
+}
+</code></pre>
+<p>工具都建在它上面：<code>tools.New</code> 由参数类型推导 schema，<code>Call</code> 先校验、不合法就返回 <code>*tools.ArgsError</code>，工具本身不会被执行。</p>
+</div>
 <pre data-title="src/tools.ts"><code class="lang-ts">
 import { resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -660,15 +747,15 @@ func ReadNote(dir string) Tool {
 }
 </code></pre>
 <div class="callout danger"><b>工具参数等于不可信输入</b>
-<p>模型给的参数可能被它读到的内容操纵（第 9 章的提示注入）。所以 <code>calculator</code> 自己写了一个只认数字和运算符的解析器，绝不用 <code>eval</code>；<code>read_note</code> 先把路径解析成绝对路径，再确认它仍在笔记目录里——只检查字符串里有没有 <code>..</code> 是不够的，绝对路径和符号拼接都能绕过。</p></div>
+<p>模型给的参数可能被它读到的内容操纵（第 9 章的提示注入）。所以 <code>calculator</code> 自己写了一个只认数字和运算符的解析器，<span data-lang="ts">绝不用 <code>eval</code>；<code>read_note</code> 先把路径解析成绝对路径，再确认它仍在笔记目录里——只检查字符串里有没有 <code>..</code> 是不够的，绝对路径和符号拼接都能绕过。</span><span data-lang="go">绝不把表达式交给任何会执行代码的东西；<code>read_note</code> 先用 <code>filepath.IsLocal</code> 挡住 <code>../</code> 和绝对路径，再经 <code>os.Root</code> 打开文件——它连"目录里的符号链接指向目录外"也会拒绝。只检查字符串里有没有 <code>..</code> 是不够的，绝对路径和符号链接都能绕过。</span></p></div>
 
-<h3>第 4 步：循环 <code>src/loop.ts</code></h3>
+<h3>第 4 步：循环 <span data-lang="ts"><code>src/loop.ts</code></span><span data-lang="go"><code>agent/loop.go</code></span></h3>
 <p>这就是第 4 章那段伪代码的完整版。逐段对照着读：</p>
 <ul>
-  <li><strong>步数上限</strong>：模型可能在两个工具之间来回绕圈，没有上限就会一直烧钱。超限时抛出的错误带着完整消息记录，方便排查。</li>
+  <li><strong>步数上限</strong>：模型可能在两个工具之间来回绕圈，没有上限就会一直烧钱。超限时<span data-lang="ts">抛出的错误</span><span data-lang="go">返回的 <code>*agent.Error</code> </span>带着完整消息记录，方便排查。</li>
   <li><strong>每个 tool_call 都要有对应的 tool 消息</strong>：模型一次可能调用多个工具；漏掉任何一个的结果，下一次请求会被 API 直接拒绝。</li>
-  <li><strong>三类错误都回灌、不抛出</strong>：工具不存在、参数不合法、执行出错——都变成 <code>isError</code> 的结果交还给模型，让它自己修正。</li>
-  <li><strong>叫停不是工具错误</strong>：用户按了 Ctrl+C，工具里的 fetch 会抛 AbortError；这时要终止整个循环，而不是把它当成"工具失败"回灌。</li>
+  <li><strong>三类错误都回灌、<span data-lang="ts">不抛出</span><span data-lang="go">不返回 error</span></strong>：工具不存在、参数不合法、执行出错——都变成 <span data-lang="ts"><code>isError</code></span><span data-lang="go"><code>IsError</code></span> 的结果交还给模型，让它自己修正。</li>
+  <li><strong>叫停不是工具错误</strong>：用户按了 Ctrl+C，<span data-lang="ts">工具里的 fetch 会抛 AbortError</span><span data-lang="go"><code>ctx</code> 被取消，工具里的 HTTP 请求跟着返回错误，此时 <code>ctx.Err()</code> 不为 nil</span>；这时要终止整个循环<span data-lang="ts"></span><span data-lang="go">、把 <code>context.Canceled</code> 返回给调用方</span>，而不是把它当成"工具失败"回灌。</li>
   <li><strong>结果截断</strong>：一个工具返回了 50 万字的日志，会把上下文撑爆。截断并告诉模型"已截断，共多少字"。</li>
 </ul>
 <pre data-title="src/loop.ts"><code class="lang-ts">
@@ -898,7 +985,7 @@ func orDefault(v, def int) int {
 }
 </code></pre>
 
-<h3>第 5 步：真实模型适配器 <code>src/models/openai-compatible.ts</code></h3>
+<h3>第 5 步：真实模型适配器 <span data-lang="ts"><code>src/models/openai-compatible.ts</code></span><span data-lang="go"><code>model/openai/compatible.go</code></span></h3>
 <p>把内部的消息格式翻译成 Chat Completions 的线上格式。值得注意的几个字段：工具定义在 <code>tools[].function.parameters</code>；模型的工具调用在 <code>message.tool_calls[]</code>，其中 <code>function.arguments</code> 是<strong>字符串</strong>，不保证是合法 JSON；工具结果用 <code>role: "tool"</code> 加 <code>tool_call_id</code> 回传；<code>finish_reason</code> 为 <code>tool_calls</code>、<code>length</code>、<code>content_filter</code> 时分别对应继续调工具、被截断、被过滤。</p>
 <pre data-title="src/models/openai-compatible.ts"><code class="lang-ts">
 import type { GenerateRequest, GenerateResult, Message, Model, StopReason, ToolCall } from '../model';
@@ -1208,9 +1295,9 @@ func deref(s *string) string {
 	return *s
 }
 </code></pre>
-<div class="callout tip"><b>arguments 解析失败怎么办</b><p>不在适配器里抛错，而是把原始字符串交给循环，让 zod 校验失败、把错误回灌给模型。这样"JSON 写坏了"和"字段写错了"走同一条自我修正的路径，代码也只有一处。</p></div>
+<div class="callout tip"><b>arguments 解析失败怎么办</b><p><span data-lang="ts">不在适配器里抛错，而是把原始字符串交给循环，让 zod 校验失败、把错误回灌给模型。</span><span data-lang="go">不在适配器里返回 error，而是把原始字符串编码成一个 JSON 字符串交给循环，让 schema 校验失败（它不是对象）、把错误回灌给模型。</span>这样"JSON 写坏了"和"字段写错了"走同一条自我修正的路径，代码也只有一处。</p></div>
 
-<h3>第 6 步：命令行入口 <code>src/main.ts</code></h3>
+<h3>第 6 步：命令行入口 <span data-lang="ts"><code>src/main.ts</code></span><span data-lang="go"><code>cmd/agent/main.go</code></span></h3>
 <p>系统提示里写清三件事：什么时候用工具、出错了怎么办、最多重试几次。打印每一轮的工具调用和结果，你才能看懂它在干什么。</p>
 <pre data-title="src/main.ts"><code class="lang-ts">
 import { type AgentEvent, runAgent } from './loop';
@@ -1603,22 +1690,39 @@ func must(t *testing.T, err error) {
 <tr><td>read_note 越界</td><td>路径穿越：读到笔记目录之外的文件</td></tr>
 <tr><td>calculator 不执行代码</td><td>有人把 calculator 改成 eval</td></tr>
 </table>
+<div data-lang="ts">
 <pre data-title="终端"><code class="lang-bash">
 bun test            # 应该看到 8 pass
 bun run typecheck   # 类型检查也要过
 </code></pre>
+</div>
+<div data-lang="go">
+<pre data-title="终端"><code class="lang-bash">
+go test -v ./agent/   # 应该看到 8 个 --- PASS，最后一行 ok
+go vet ./...          # 静态检查也要过
+</code></pre>
+</div>
 
 <h2>7 · 接入真实模型</h2>
+<div data-lang="ts">
 <pre data-title="终端"><code class="lang-bash">
 cp .env.example .env    # 填好 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL
 bun run agent "今天几号？周报模板里写的截止时间是什么？离截止还有多少小时？"
 </code></pre>
-<p>多试几个问题，专门找它的失败：问一个不存在的笔记、给一个错的时区、让它算 <code>1/0</code>、让它读 <code>../package.json</code>。每次失败时看打印出来的工具调用，判断是提示词、工具说明还是工具实现的问题。</p>
+</div>
+<div data-lang="go">
+<pre data-title="终端"><code class="lang-bash">
+cp .env.example .env    # 填好 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL
+set -a; source .env; set +a   # Go 不会自动读取 .env
+go run ./cmd/agent "今天几号？周报模板里写的截止时间是什么？离截止还有多少小时？"
+</code></pre>
+</div>
+<p>多试几个问题，专门找它的失败：问一个不存在的笔记、给一个错的时区、让它算 <code>1/0</code>、让它读 <span data-lang="ts"><code>../package.json</code></span><span data-lang="go"><code>../go.mod</code></span>。每次失败时看打印出来的工具调用，判断是提示词、工具说明还是工具实现的问题。</p>
 
 <div class="quiz" data-answer="2">
-<p class="q">模型一次返回了两个 tool_call：一个查时间、一个读笔记。读笔记的工具抛了异常。正确的处理是？</p>
+<p class="q">模型一次返回了两个 tool_call：一个查时间、一个读笔记。读笔记的工具<span data-lang="ts">抛了异常</span><span data-lang="go">返回了错误</span>。正确的处理是？</p>
 <ol>
-  <li>立即抛出异常，终止循环</li>
+  <li><span data-lang="ts">立即抛出异常</span><span data-lang="go">立即返回错误</span>，终止循环</li>
   <li>两个 tool_call 都追加对应的 tool 消息，读笔记那条标为错误，然后继续下一轮</li>
   <li>只追加查时间的结果，跳过失败的那个</li>
   <li>重新请求模型，丢弃这一轮的两个调用</li>
@@ -1628,28 +1732,29 @@ bun run agent "今天几号？周报模板里写的截止时间是什么？离�
 
 <h2>8 · 验收标准</h2>
 <ul class="checklist">
-  <li><code>bun test</code> 8 个测试全部通过，<code>bun run typecheck</code> 无错误</li>
+  <li><span data-lang="ts"><code>bun test</code> 8 个测试全部通过，<code>bun run typecheck</code> 无错误</span><span data-lang="go"><code>go test ./...</code> 8 个测试全部通过，<code>go vet ./...</code> 没有报告</span></li>
   <li>真实模型能回答需要两个以上工具配合的问题</li>
   <li>故意问一个不存在的笔记，能看到工具报错、模型改用 <code>"?"</code> 列出笔记后读对</li>
   <li>运行中按 Ctrl+C 能立即停止，不再发出请求</li>
-  <li>能不看代码，口头讲清 loop.ts 里每个 <code>if</code> 在防什么</li>
+  <li>能不看代码，口头讲清 <span data-lang="ts">loop.ts</span><span data-lang="go"><code>agent/loop.go</code></span> 里每个 <code>if</code> 在防什么</li>
 </ul>
 
 <h2>9 · 进阶挑战</h2>
 <ol>
-  <li><strong>并行执行工具</strong>：同一轮的多个 tool_call 互不依赖时用 <code>Promise.all</code> 并行跑，但消息顺序必须与调用顺序一致。为它补一个测试。</li>
+  <li><strong>并行执行工具</strong>：同一轮的多个 tool_call 互不依赖时用 <span data-lang="ts"><code>Promise.all</code></span><span data-lang="go">goroutine 加 <code>errgroup</code>（或 <code>sync.WaitGroup</code>）</span>并行跑，但消息顺序必须与调用顺序一致。为它补一个测试。</li>
   <li><strong>流式输出</strong>：给适配器加 <code>stream: true</code>，边生成边打印文字；工具调用的参数是分片到达的，要自己拼接。</li>
-  <li><strong>预算上限</strong>：给 <code>runAgent</code> 加 <code>maxInputTokens</code>，累计用量超限就停，错误里说明花了多少。</li>
-  <li><strong>第二家适配器</strong>：照着 Model 接口，为另一家原生 API（比如 Anthropic Messages API）写一个适配器，<code>loop.ts</code> 一行都不改。</li>
+  <li><strong>预算上限</strong>：给 <span data-lang="ts"><code>runAgent</code> 加 <code>maxInputTokens</code></span><span data-lang="go"><code>agent.Options</code> 加 <code>MaxInputTokens</code></span>，累计用量超限就停，错误里说明花了多少。</li>
+  <li><strong>第二家适配器</strong>：照着 Model 接口，为另一家原生 API（比如 Anthropic Messages API）写一个适配器，<span data-lang="ts"><code>loop.ts</code></span><span data-lang="go"><code>agent/loop.go</code></span> 一行都不改。</li>
   <li><strong>工具说明的 A/B</strong>：把 <code>read_note</code> 的 description 去掉"不知道文件名时先传 ?"这句，跑十次同一个问题，统计它找对文件的次数。这就是 P6 评测的雏形。</li>
 </ol>
 
 <h2>10 · 常见坑</h2>
 <ul>
-  <li><strong>FakeModel 不复制请求</strong>：循环之后还会往同一个 <code>messages</code> 数组里 push，断言会看到"未来"的消息，测试结果莫名其妙。</li>
-  <li><strong>assistant 消息的 content 传了空字符串</strong>：有些兼容端点要求只有工具调用时 content 为 <code>null</code>，适配器里用 <code>m.content || null</code>。</li>
-  <li><strong>只看 <code>toolCalls.length === 0</code> 判断完成</strong>：截断和拒答也是零个工具调用，要先看 <code>stopReason</code>。</li>
-  <li><strong>JSON Schema 里多了 <code>$schema</code> 键</strong>：部分端点不认识它会报错，<code>toJsonSchema</code> 里把它去掉。</li>
+  <li><strong>FakeModel 不复制请求</strong>：循环之后还会往同一个 <code>messages</code> <span data-lang="ts">数组里 push</span><span data-lang="go">切片里 append（底层数组是共用的）</span>，断言会看到"未来"的消息，测试结果莫名其妙。</li>
+  <li><strong>assistant 消息的 content 传了空字符串</strong>：有些兼容端点要求只有工具调用时 content 为 <code>null</code>，适配器里<span data-lang="ts">用 <code>m.content || null</code></span><span data-lang="go">在 content 为空时写 <code>nil</code>（编码成 <code>null</code>）</span>。</li>
+  <li><strong>只看 <span data-lang="ts"><code>toolCalls.length === 0</code></span><span data-lang="go"><code>len(reply.ToolCalls) == 0</code></span> 判断完成</strong>：截断和拒答也是零个工具调用，要先看 <span data-lang="ts"><code>stopReason</code></span><span data-lang="go"><code>StopReason</code></span>。</li>
+  <li data-lang="ts"><strong>JSON Schema 里多了 <code>$schema</code> 键</strong>：部分端点不认识它会报错，<code>toJsonSchema</code> 里把它去掉。</li>
+  <li data-lang="go"><strong>切片字段推导成 <code>null | array</code></strong>：Go 的切片可以是 nil，jsonschema-go 推导出的类型就允许 null，模型可能真给你一个 <code>null</code>。<code>schema.For</code> 里把它改回 <code>array</code>，没有就要求给空数组。</li>
   <li><strong>小模型无视工具</strong>：一轮就"答完"了而且答案是编的——换一个支持工具调用的模型，而不是去加长提示词。</li>
 </ul>
 
@@ -1657,7 +1762,7 @@ bun run agent "今天几号？周报模板里写的截止时间是什么？离�
 <ul>
   <li>Agent 的骨架就是"请求模型 → 执行工具 → 结果回灌"的循环，加上步数上限与停止条件。</li>
   <li>工具的三类错误都回灌给模型，让它自我修正；用户叫停则立即终止。</li>
-  <li>一份 zod schema 同时用于"告诉模型"和"校验模型"。</li>
+  <li>一份<span data-lang="ts"> zod schema</span><span data-lang="go">由 struct 推导出的 schema </span>同时用于"告诉模型"和"校验模型"。</li>
   <li>模型的参数是不可信输入：工具要自带边界检查。</li>
   <li>循环只依赖 Model 接口，所以能用假模型写出确定性的测试。</li>
 </ul></div>
@@ -1668,13 +1773,14 @@ bun run agent "今天几号？周报模板里写的截止时间是什么？离�
   <li><a href="https://www.anthropic.com/engineering/writing-tools-for-agents" target="_blank" rel="noopener">Writing effective tools for agents — with agents</a> <span class="src">Anthropic · 2025-09-11 · 工具命名、返回量与可执行的错误信息</span></li>
   <li><a href="https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create" target="_blank" rel="noopener">Chat Completions API 参考</a> <span class="src">OpenAI · tools、tool_calls、finish_reason 字段</span></li>
   <li><a href="https://github.com/humanlayer/12-factor-agents" target="_blank" rel="noopener">12-Factor Agents</a> <span class="src">HumanLayer · "Own your control flow""Compact errors into context window"</span></li>
-  <li><a href="https://zod.dev/json-schema" target="_blank" rel="noopener">Zod：JSON Schema</a> <span class="src">z.toJSONSchema</span></li>
+  <li data-lang="ts"><a href="https://zod.dev/json-schema" target="_blank" rel="noopener">Zod：JSON Schema</a> <span class="src">z.toJSONSchema</span></li>
+  <li data-lang="go"><a href="https://pkg.go.dev/github.com/google/jsonschema-go/jsonschema" target="_blank" rel="noopener">jsonschema-go</a> <span class="src">Google · 从 Go 类型推导 JSON Schema（For）与校验（Resolve、Validate）</span></li>
 </ul>
 </article>
 <script>
 window.addEventListener('DOMContentLoaded', () => {
   const lines = [
-    ['dim', '$ bun run agent "今天几号？周报模板里写的截止时间是什么？离截止还有多少小时？"', '用户给出目标。系统提示 + 这句话构成第一轮的上下文。'],
+    ['dim', () => `$ ${document.documentElement.dataset.codeLang === 'go' ? 'go run ./cmd/agent' : 'bun run agent'} "今天几号？周报模板里写的截止时间是什么？离截止还有多少小时？"`, '用户给出目标。系统提示 + 这句话构成第一轮的上下文。'],
     ['call', '→ get_time({"timezone":"Asia/Shanghai"})', '第 1 轮：模型不知道今天几号，先调用工具查。注意它自己选了时区。'],
     ['ok', '← 2026年11月25日星期三 中国标准时间 10:12:03', '工具在你的进程里执行，结果追加进上下文。'],
     ['call', '→ read_note({"name":"weekly"})', '第 2 轮：模型去读周报模板，但文件名少写了 .md。'],
@@ -1698,7 +1804,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const [cls, text, explain] = lines[i++];
     const span = document.createElement('span');
     span.className = `line ${cls}`;
-    span.textContent = text;
+    span.textContent = typeof text === 'function' ? text() : text;
     term.append(span);
     if (explain) note.textContent = explain;
     if (i >= lines.length) stop();

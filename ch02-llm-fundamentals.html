@@ -101,7 +101,7 @@
 <ol>
   <li><strong>用户体验</strong>：交互式场景下首个 token 早到，用户感觉快得多。</li>
   <li><strong>工具调用参数是分片到达的</strong>：在收到完整参数之前不能执行工具。流在工具调用中途断开时，那次调用必须作废，而不是执行一半的参数。</li>
-  <li><strong>超时要分两种</strong>：等待首个事件的超时，和两个事件之间的间隔超时。只设一个总超时，会遇到"连接没断但再也没有数据"的僵死请求——批量任务可能因此卡住几个小时。再加一个单次请求的总时长上限，并与调用方的取消信号（AbortSignal）合并。</li>
+  <li><strong>超时要分两种</strong>：等待首个事件的超时，和两个事件之间的间隔超时。只设一个总超时，会遇到"连接没断但再也没有数据"的僵死请求——批量任务可能因此卡住几个小时。再加一个单次请求的总时长上限，并与调用方的取消信号<span data-lang="ts">（AbortSignal）合并</span><span data-lang="go">合并：Go 里从调用方的 <code>context.Context</code> 派生，用户取消会自动传下来</span>。</li>
 </ol>
 
 <pre data-title="把用户取消、空闲超时和总时长上限合并成一个信号"><code class="lang-ts">
@@ -209,7 +209,7 @@ func requestContext(parent context.Context, idle, total time.Duration) (ctx cont
 <div class="callout danger"><b>排查"缓存命中率低"的清单</b>
 <ul>
   <li>系统提示开头有时间戳、请求 ID、随机示例顺序等每次都变的内容</li>
-  <li>工具列表顺序不固定（例如从 Map/Set 遍历、多个 MCP 服务器并发返回后拼接）</li>
+  <li>工具列表顺序不固定（例如从 <span data-lang="ts">Map/Set 遍历</span><span data-lang="go">map 遍历（Go 的 map 遍历顺序本身就是随机的）</span>、多个 MCP 服务器并发返回后拼接）</li>
   <li>JSON 序列化时键的顺序不稳定</li>
   <li>修改了历史消息（例如事后截断某条工具结果），而不是只追加</li>
   <li>前缀短于该模型的最小缓存长度，静默不缓存</li>

@@ -559,7 +559,8 @@ func gzipAndRemove(path string) error {
 </ul>
 
 <h3>8.4 发布</h3>
-<p>面向个人用户的本地 agent，<strong>单文件可执行</strong>（例如 Bun 的 <code>bun build --compile</code>）能大幅降低安装门槛：下载一个文件就能跑。代价是要格外注意那些运行时才加载的东西——动态 import、运行时读取的文件、前端资源——它们是否真的被打进了包里。每次改了这类东西，都要用打包后的产物在一个干净目录里实跑一次体检和一次模型调用。</p>
+<p data-lang="ts">面向个人用户的本地 agent，<strong>单文件可执行</strong>（例如 Bun 的 <code>bun build --compile</code>）能大幅降低安装门槛：下载一个文件就能跑。代价是要格外注意那些运行时才加载的东西——动态 import、运行时读取的文件、前端资源——它们是否真的被打进了包里。每次改了这类东西，都要用打包后的产物在一个干净目录里实跑一次体检和一次模型调用。</p>
+<p data-lang="go">面向个人用户的本地 agent，<strong>单文件可执行</strong>能大幅降低安装门槛：下载一个文件就能跑。Go 的 <code>go build</code> 天然产出单个可执行文件，依赖都是纯 Go（比如用 <code>modernc.org/sqlite</code> 而不是要 cgo 的驱动）时还能直接交叉编译到各个平台。代价是要格外注意那些运行时才读取的东西——提示词文件、前端资源——它们是否用 <code>go:embed</code> 真的嵌进了二进制，而不是在开发机上碰巧能从源码目录读到。每次改了这类东西，都要用编译出的产物在一个干净目录里实跑一次体检和一次模型调用。</p>
 
 <table>
 <tr><th>上线前检查</th><th>为什么</th></tr>

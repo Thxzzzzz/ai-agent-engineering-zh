@@ -463,7 +463,8 @@ func IsRetryable(err error) bool {
   <li><strong>空闲超时</strong>：等响应头、流式输出两次事件之间的最大间隔。防止"连接没断、但对方不再说话"的僵死。</li>
   <li><strong>总时长上限</strong>：单次请求无论如何不能超过的时间。流式响应可能一直慢慢吐字，空闲超时永远不触发。</li>
 </ul>
-<p>两层超时都要和调用方的取消信号（<code>AbortSignal</code>）合并，让上层可以随时中止整条链路。</p>
+<p data-lang="ts">两层超时都要和调用方的取消信号（<code>AbortSignal</code>）合并，让上层可以随时中止整条链路。</p>
+<p data-lang="go">两层超时都要从调用方的 <code>context.Context</code> 派生（第 2 章的 <code>requestContext</code>），让上层取消 ctx 就能随时中止整条链路。</p>
 
 <h2>6 · 崩溃恢复与优雅退出</h2>
 <h3>重启时怎么处理"进行中"的任务</h3>
@@ -612,7 +613,7 @@ func (b *Batcher[T]) fire(key string, buf *batch[T], gen int) {
 
 <h2>9 · 反模式清单</h2>
 <ul>
-  <li><strong>状态只在内存里</strong>："正在等审批"存在某个 Promise 里，进程一重启就全没了。</li>
+  <li><strong>状态只在内存里</strong>："正在等审批"<span data-lang="ts">存在某个 Promise 里</span><span data-lang="go">只是某个 goroutine 阻塞在 channel 上等结果</span>，进程一重启就全没了。</li>
   <li><strong>先查后改</strong>：SELECT 判断状态再 UPDATE，并发下会被两个入口同时处理。</li>
   <li><strong>随机幂等键</strong>：每次重试一个新 UUID，等于没有幂等。</li>
   <li><strong>无差别重试</strong>：把校验失败、权限错误也拿去重试，或者对写操作整轮重跑。</li>

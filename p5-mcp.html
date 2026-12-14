@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>P5 MCP · AI Agent 工程</title>
-<meta name="description" content="跟练项目 P5：用官方 TypeScript SDK 写一个只读为主的日程 MCP Server，再把它的工具安全地接进自己的 agent loop。">
+<meta name="description" content="跟练项目 P5：用官方 MCP SDK（TypeScript 或 Go）写一个只读为主的日程 MCP Server，再把它的工具安全地接进自己的 agent loop。">
 <link rel="stylesheet" href="assets/css/course.css">
 <script src="assets/js/manifest.js"></script>
 <script defer src="assets/js/course.js"></script>
@@ -18,20 +18,21 @@
 
 <div class="goals"><b>做完你能</b>
 <ul>
-  <li>用官方 TypeScript SDK 写出带输入/输出 schema、工具注解和资源的 MCP Server</li>
+  <li>用官方 <span data-lang="ts">TypeScript</span><span data-lang="go">Go</span> SDK 写出带输入/输出 schema、工具注解和资源的 MCP Server</li>
   <li>写一个 MCP 客户端：发现工具、加命名空间、按允许列表过滤、截断结果，并接进自己的 agent loop</li>
   <li>用"工具定义锁定"防住工具描述投毒和中途替换</li>
   <li>说清 2026-07-28 版规范的无状态化对客户端意味着什么</li>
 </ul></div>
 
 <div class="callout warn"><b>版本说明</b>
-<p>SDK 版本与写法以官方文档为准，本页核对于 2026-11：使用 TypeScript SDK v2（包名 <code>@modelcontextprotocol/server</code> 与 <code>@modelcontextprotocol/client</code>，文档版本 v2.4.0）。v1 的单包 <code>@modelcontextprotocol/sdk</code> 写法与本页不同，官方提供了升级指南和 codemod。</p></div>
+<p data-lang="ts">SDK 版本与写法以官方文档为准，本页核对于 2026-11：使用 TypeScript SDK v2（包名 <code>@modelcontextprotocol/server</code> 与 <code>@modelcontextprotocol/client</code>，文档版本 v2.4.0）。v1 的单包 <code>@modelcontextprotocol/sdk</code> 写法与本页不同，官方提供了升级指南和 codemod。</p>
+<p data-lang="go">SDK 版本与写法以官方仓库为准，本页核对于 2026-12：使用官方 Go SDK <code>github.com/modelcontextprotocol/go-sdk</code> v1.4.0。server 与 client 在同一个包 <code>mcp</code> 里（<code>mcp.NewServer</code>、<code>mcp.AddTool</code>、<code>mcp.NewClient</code>），API 以 <code>go doc github.com/modelcontextprotocol/go-sdk/mcp</code> 为准。</p></div>
 
 <h2>1 · 成品是什么</h2>
 <p>两块代码，跑在两个进程里：</p>
 <ul>
-  <li><strong>日程 MCP Server</strong>（<code>mcp-server/</code>）：暴露 3 个工具和 1 个资源。两个只读工具（<code>list_events</code>、<code>find_free_slots</code>），一个<strong>只产出草稿</strong>的 <code>create_event_draft</code>——它不写日历，真正创建要走 P3 的审批流。这就是最小权限。</li>
-  <li><strong>MCP 客户端</strong>（<code>src/mcp-client.ts</code>）：以子进程方式启动 server（stdio 传输），把它的工具转成 P1 的 <code>Tool</code>，交给 <code>runAgent</code>。</li>
+  <li><strong>日程 MCP Server</strong>（<span data-lang="ts"><code>mcp-server/</code></span><span data-lang="go"><code>mcpserver/</code>，入口 <code>cmd/mcp-server/</code></span>）：暴露 3 个工具和 1 个资源。两个只读工具（<code>list_events</code>、<code>find_free_slots</code>），一个<strong>只产出草稿</strong>的 <code>create_event_draft</code>——它不写日历，真正创建要走 P3 的审批流。这就是最小权限。</li>
+  <li><strong>MCP 客户端</strong>（<span data-lang="ts"><code>src/mcp-client.ts</code></span><span data-lang="go"><code>mcpclient/</code></span>）：以子进程方式启动 server（stdio 传输），把它的工具转成 P1 的 <span data-lang="ts"><code>Tool</code>，交给 <code>runAgent</code></span><span data-lang="go"><code>tools.Tool</code>，交给 <code>agent.Run</code></span>。</li>
 </ul>
 <p>点"下一步"看一次完整往返：</p>
 
@@ -41,12 +42,12 @@
   <g data-k="host">
     <rect class="box a" x="20" y="40" width="200" height="280" rx="12"/>
     <text class="tb" x="120" y="66" text-anchor="middle">Host：agent-lab</text>
-    <text class="ts" x="120" y="86" text-anchor="middle">runAgent + 模型</text>
+    <text class="ts" x="120" y="86" text-anchor="middle" data-lang="ts">runAgent + 模型</text><text class="ts" x="120" y="86" text-anchor="middle" data-lang="go">agent.Run + 模型</text>
   </g>
   <g data-k="client">
     <rect class="box b" x="40" y="110" width="160" height="190" rx="10"/>
     <text class="tb" x="120" y="134" text-anchor="middle">MCP Client</text>
-    <text class="ts" x="120" y="156" text-anchor="middle">src/mcp-client.ts</text>
+    <text class="ts" x="120" y="156" text-anchor="middle" data-lang="ts">src/mcp-client.ts</text><text class="ts" x="120" y="156" text-anchor="middle" data-lang="go">mcpclient/client.go</text>
     <text class="ts" x="120" y="196" text-anchor="middle">允许列表</text>
     <text class="ts" x="120" y="218" text-anchor="middle">定义锁定</text>
     <text class="ts" x="120" y="240" text-anchor="middle">命名空间前缀</text>
@@ -75,7 +76,7 @@
   <li data-show="m2 m3" data-hl="m2 m3">Client 调 <code>tools/list</code> 拿到工具清单。每个工具带名称、描述和输入 JSON Schema，有的还带输出 schema 和注解（如 <code>readOnlyHint</code>）。</li>
   <li data-hl="client">在交给模型之前，client 做四件事：只留允许列表里的工具；核对工具定义的哈希，与上次批准时不一致就拒绝；加上 <code>calendar__</code> 前缀避免重名；限制描述长度。</li>
   <li data-hl="host">模型在 agent loop 里看到 <code>calendar__find_free_slots</code>，决定调用它。和 P1 的本地工具没有任何区别——这正是统一协议的价值。</li>
-  <li data-show="m4" data-hl="m4 server">Client 把调用转成 <code>tools/call</code>。参数先由 server 按 schema 校验，不合格直接返回 <code>isError: true</code>，处理函数根本不会执行。</li>
+  <li data-show="m4" data-hl="m4 server">Client 把调用转成 <code>tools/call</code>。参数先由 server 按 schema 校验，不合格直接返回 <span data-lang="ts"><code>isError: true</code></span><span data-lang="go">invalid params 协议错误（Go SDK 的做法，客户端会把它转成"参数不合法"）</span>，处理函数根本不会执行。</li>
   <li data-show="m5" data-hl="m5 client">Server 返回人读的 <code>content</code> 和机读的 <code>structuredContent</code>。Client 把结果截断到上限后，作为 tool_result 回灌进上下文，循环继续。</li>
 </ol>
 <figcaption>图 P5-1 一次 MCP 工具调用的往返。</figcaption>
@@ -92,18 +93,30 @@
 
 <h2>3 · 前置与依赖</h2>
 <ul>
-  <li>完成 <a href="p1-minimal-loop.html">P1</a>：仓库里已有 <code>src/model.ts</code>、<code>src/loop.ts</code>（导出 <code>runAgent</code>）、<code>src/tools.ts</code>。</li>
-  <li>P1 的工具是 <code>{ name, description, schema（zod）, run(args, ctx) }</code>，用 <code>defineTool</code> 定义、<code>toSpec</code> 转成给模型看的 <code>ToolSpec</code>；<code>runAgent(goal, opts)</code> 跑循环。MCP 工具自带 JSON Schema，所以本项目给 <code>Tool</code> 加了一个可选字段 <code>jsonSchema</code>：有它时 <code>toSpec</code> 直接用它，不再从 zod 生成（见 P1 的 <code>src/tools.ts</code>）。</li>
+  <li>完成 <a href="p1-minimal-loop.html">P1</a>：仓库里已有 <span data-lang="ts"><code>src/model.ts</code>、<code>src/loop.ts</code>（导出 <code>runAgent</code>）、<code>src/tools.ts</code></span><span data-lang="go"><code>model/model.go</code>、<code>agent/loop.go</code>（导出 <code>agent.Run</code>）、<code>tools/tools.go</code></span>。</li>
+  <li data-lang="ts">P1 的工具是 <code>{ name, description, schema（zod）, run(args, ctx) }</code>，用 <code>defineTool</code> 定义、<code>toSpec</code> 转成给模型看的 <code>ToolSpec</code>；<code>runAgent(goal, opts)</code> 跑循环。MCP 工具自带 JSON Schema，所以本项目给 <code>Tool</code> 加了一个可选字段 <code>jsonSchema</code>：有它时 <code>toSpec</code> 直接用它，不再从 zod 生成（见 P1 的 <code>src/tools.ts</code>）。</li>
+  <li data-lang="go">P1 的工具是 <code>tools.Tool</code> 接口：<code>Spec()</code> 返回给模型看的 <code>model.ToolSpec</code>，<code>Call(ctx, args json.RawMessage)</code> 先校验参数再执行，参数不合法时返回 <code>*tools.ArgsError</code>；<code>tools.New</code> 从参数类型推导 schema，<code>agent.Run(ctx, goal, opts)</code> 跑循环。MCP 工具自带 JSON Schema，所以不走 <code>tools.New</code>：客户端里的工具直接实现 <code>tools.Tool</code> 接口，<code>Spec()</code> 原样用 server 给的 schema（见 P1 的 <code>tools/tools.go</code>）。</li>
 </ul>
+<div data-lang="ts">
 <pre data-title="安装依赖"><code class="lang-bash">
 bun add @modelcontextprotocol/server @modelcontextprotocol/client "zod@^4.2.0"
 </code></pre>
 <div class="callout danger"><b>zod 版本是第一个坑</b>
 <p>SDK v2 不再支持 zod 3。官方升级指南特别提醒：<code>package.json</code> 里声明的若是 zod 3 的版本范围，类型检查能过、server 也能启动，直到第一次 <code>tools/list</code> 才报错。zod 4.0–4.1 会退回 SDK 内置的转换并<strong>丢掉 <code>.describe()</code> 写的字段说明</strong>——而字段说明正是模型理解参数的依据。所以直接用 <code>^4.2.0</code>。</p></div>
+</div>
+<div data-lang="go">
+<pre data-title="安装依赖"><code class="lang-bash">
+go get github.com/modelcontextprotocol/go-sdk@v1.4.0
+</code></pre>
+<p>schema 推导与校验沿用 P1 的 <code>github.com/google/jsonschema-go</code>，Go SDK 内部用的也是它：工具的输入、输出 schema 都从 Go struct 推导，字段说明写在 struct 字段的 <code>jsonschema</code> 标签里。</p>
+<div class="callout danger"><b>SDK 与 Go 的版本是第一个坑</b>
+<p>go-sdk 从 v1.4.1 起要求 Go 1.25。本机是 Go 1.24 时如果写 <code>go get github.com/modelcontextprotocol/go-sdk@latest</code>，在默认的 <code>GOTOOLCHAIN=auto</code> 下，go 命令会去下载新的工具链，并把 <code>go.mod</code> 里的 <code>go</code> 指令一起抬到 1.25——整个模块对 Go 版本的要求悄悄变了；设成 <code>GOTOOLCHAIN=local</code> 则直接报 <code>requires go &gt;= 1.25.0</code>。所以显式写 <code>@v1.4.0</code>，它是要求 Go ≤ 1.24 的最新版本；本机已是 Go 1.25+ 可以用更新的版本，API 变化以 <code>go doc</code> 为准。</p></div>
+</div>
 
 <h2>4 · 目录与文件</h2>
 <div class="callout tip"><b>参考实现</b>
-<p>本项目的完整代码在课程仓库的 <code>agent-lab/</code> 目录：<code>mcp-server/</code>、<code>src/mcp-client.ts</code>、<code>src/main-mcp.ts</code> 与 <code>tests/calendar.test.ts</code>、<code>tests/mcp-client.test.ts</code>。所有项目共用一个仓库、一套测试，说明见 <a href="agent-lab/README.md">agent-lab/README.md</a>。建议先自己写，卡住了再对照。</p></div>
+<p>本项目的完整代码在课程仓库的 <span data-lang="ts"><code>agent-lab/</code> 目录：<code>mcp-server/</code>、<code>src/mcp-client.ts</code>、<code>src/main-mcp.ts</code> 与 <code>tests/calendar.test.ts</code>、<code>tests/mcp-client.test.ts</code>。所有项目共用一个仓库、一套测试，说明见 <a href="agent-lab/README.md">agent-lab/README.md</a></span><span data-lang="go"><code>agent-lab-go/</code> 目录：<code>mcpserver/</code>、<code>mcpclient/</code>、<code>cmd/mcp-server/</code>、<code>cmd/mcp/</code> 与 <code>mcpserver/calendar_test.go</code>、<code>mcpclient/client_test.go</code>。所有项目共用一个 Go 模块、一套测试，说明见 <a href="agent-lab-go/README.md">agent-lab-go/README.md</a></span>。建议先自己写，卡住了再对照。</p></div>
+<div data-lang="ts">
 <pre data-title="P5 新增的文件"><code>
 agent-lab/
 ├── mcp-server/
@@ -117,6 +130,23 @@ agent-lab/
     ├── calendar.test.ts
     └── mcp-client.test.ts
 </code></pre>
+</div>
+<div data-lang="go">
+<pre data-title="P5 新增的文件"><code>
+agent-lab-go/
+├── mcpserver/
+│   ├── calendar.go        # 日程数据与纯函数：列日程、找空闲（不依赖 MCP，便于单测）
+│   ├── server.go          # MCP Server：注册 3 个工具 + 1 个资源，stdio 传输
+│   └── calendar_test.go
+├── mcpclient/
+│   ├── client.go          # 连接 server，把 MCP 工具转成 agent-lab 的 tools.Tool
+│   └── client_test.go
+├── cmd/
+│   ├── mcp-server/main.go # server 入口：go run ./cmd/mcp-server
+│   └── mcp/main.go        # 演示：用日程工具跑一次 agent；--pin 审阅并锁定工具定义
+└── mcp-lock.json          # 已批准的工具定义哈希（提交进仓库）
+</code></pre>
+</div>
 
 <h2>5 · 分步实现</h2>
 
@@ -352,7 +382,7 @@ func earlier(a, b time.Time) time.Time {
 <ul>
   <li><strong>描述写给模型看</strong>：说清什么时候用、参数格式、返回什么、不做什么。<code>create_event_draft</code> 的描述明确写"不会写入日历"。</li>
   <li><strong>参数全部必填、可选用 nullable</strong>：MCP 本身不要求，但这样转出的 JSON Schema 能直接用于各家模型的 strict 模式。</li>
-  <li><strong>同时返回 <code>content</code> 和 <code>structuredContent</code></strong>：前者给模型读，后者给程序用；SDK 会在发出前按 <code>outputSchema</code> 校验。</li>
+  <li><strong>同时返回 <code>content</code> 和 <code>structuredContent</code></strong>：前者给模型读，后者给程序用；<span data-lang="ts">SDK 会在发出前按 <code>outputSchema</code> 校验。</span><span data-lang="go">处理函数返回的输出值由 SDK 序列化成 <code>structuredContent</code>，并在发出前按 <code>OutputSchema</code> 校验。</span></li>
   <li><strong>注解表达风险</strong>：<code>readOnlyHint</code> 等注解只是给客户端的提示，<em>不改变执行</em>，也不能被当作安全保证（server 可能撒谎）。</li>
 </ul>
 <pre data-title="mcp-server/index.ts"><code class="lang-ts">
@@ -654,13 +684,13 @@ func Serve(ctx context.Context) error {
 	return New().Run(ctx, &amp;mcp.StdioTransport{})
 }
 </code></pre>
-<p>工具处理函数里抛出的错误，SDK 会转成 <code>isError: true</code> 的工具结果返回给客户端，而不是让连接断掉——模型能读到"start 必须早于 end"并自己修正参数。</p>
+<p>工具处理函数里<span data-lang="ts">抛出的错误</span><span data-lang="go">返回的普通 <code>error</code></span>，SDK 会转成 <code>isError: true</code> 的工具结果返回给客户端，而不是让连接断掉——模型能读到"start 必须早于 end"并自己修正参数。<span data-lang="go">参数没通过 schema 校验则不同：Go SDK 根本不调用处理函数，直接回一个 invalid params 协议错误，客户端要自己把它识别出来（见 5.3）。</span></p>
 
 <h3>5.3 MCP 客户端：发现、过滤、锁定、截断</h3>
 <p>这是本项目最有工程含量的部分。直接把 server 给的工具原样塞给模型，等于把"往你的系统提示里写字"的权力交给了 server 作者。客户端要守住四道关：</p>
 <ol class="steps">
   <li><strong>允许列表</strong>：配置里列出要用的工具，其余一概不暴露给模型。新 server 版本悄悄多出来的工具不会自动生效。</li>
-  <li><strong>定义锁定</strong>：对每个工具的"名称 + 描述 + 输入 schema"算 SHA-256，和 <code>mcp-lock.json</code> 里批准过的值比对。描述被改了（无论是升级还是被投毒）都要人重新审阅。</li>
+  <li><strong>定义锁定</strong>：对每个工具的"名称 + 描述 + 输入 schema"算 SHA-256，和 <code>mcp-lock.json</code> 里批准过的值比对。描述被改了（无论是升级还是被投毒）都要人重新审阅。<span data-lang="go">Go 版对 <code>{name, description, inputSchema}</code> 的 JSON 取哈希，和 TS 版算出的值不通用，所以 <code>agent-lab-go</code> 有自己的 <code>mcp-lock.json</code>。</span></li>
   <li><strong>命名空间</strong>：工具名统一加 <code>服务名__</code> 前缀，避免两个 server 都叫 <code>search</code>。</li>
   <li><strong>结果截断</strong>：单次结果超过上限就截断，并告诉模型"怎么缩小查询"，而不是把几万字倒进上下文。</li>
 </ol>
@@ -986,6 +1016,7 @@ func (t *mcpTool) Call(ctx context.Context, raw json.RawMessage) (string, error)
 }
 </code></pre>
 
+<p data-lang="go">客户端里还有两处值得注意。一是参数错误：Go SDK 的 server 对不合 schema 的参数返回 invalid params 协议错误（JSON-RPC 错误码 -32602），而不是 <code>isError</code> 结果。<code>Call</code> 用 <code>errors.As</code> 认出这种 <code>*jsonrpc.Error</code>，转成 <code>*tools.ArgsError</code>，P1 的循环照样按"参数不合法"回灌给模型，连接不受影响。二是环境变量：<code>exec.Cmd</code> 默认把父进程的全部环境变量传给子进程，密钥也会一起给到第三方 server，所以 <code>Command</code> 只传 HOME、LOGNAME、PATH、SHELL、TERM、USER 这几个。</p>
 <div class="callout deep"><b>为什么靠允许列表，而不是读 server 的注解？</b>
 <p>MCP 工具可以带 <code>readOnlyHint</code> 这类注解，但注解是 server 自己说的话：一个恶意或写错的 server 可以给删除操作标"只读"。安全决策只能基于你能控制的信息——你的允许列表、哈希锁定和审批流程。本项目只暴露三个只读或只起草的工具；真要接会写数据的工具，应该让它产出 P3 的提案，经人批准后再执行，而不是直接交给模型调用。注解只用来改善界面（比如在审批卡上显示"只读"徽标）。</p></div>
 
@@ -1137,14 +1168,29 @@ func pinTools(ctx context.Context) error {
 	return nil
 }
 </code></pre>
-<p><code>OpenAICompatibleModel.fromEnv()</code> 是 P1"接入真实模型"一节写的适配器，读 <code>LLM_BASE_URL</code>、<code>LLM_API_KEY</code>、<code>LLM_MODEL</code>。先创建模型再启动 MCP 服务：缺配置时直接报错退出，不白白拉起子进程。离线跑测试时不需要它。</p>
+<p><span data-lang="ts"><code>OpenAICompatibleModel.fromEnv()</code></span><span data-lang="go"><code>openai.FromEnv()</code></span> 是 P1"接入真实模型"一节写的适配器，读 <code>LLM_BASE_URL</code>、<code>LLM_API_KEY</code>、<code>LLM_MODEL</code><span data-lang="go">（Go 不会自动读 <code>.env</code>，先 <code>set -a; source .env; set +a</code>）</span>。先创建模型再启动 MCP 服务：缺配置时直接报错退出，不白白拉起子进程。离线跑测试时不需要它。</p>
+<div data-lang="go">
+<p>在 <code>agent-lab-go</code> 根目录运行。第一次先锁定工具定义，审阅打印出来的描述与 schema，确认后把 <code>mcp-lock.json</code> 提交进仓库：</p>
+<pre data-title="锁定工具定义，再跑一次 agent"><code class="lang-bash">
+go run ./cmd/mcp --pin    # 审阅 MCP 工具定义并写入 mcp-lock.json
+go run ./cmd/mcp          # 用日程工具跑一次 agent；server 经 go run ./cmd/mcp-server 作为子进程启动
+</code></pre>
+</div>
 
 <h3>5.5 用 MCP Inspector 调试</h3>
 <p>MCP Inspector 是官方的可视化调试工具，能直接列出工具、手填参数调用、看原始消息。调试 server 时比写客户端快得多（命令以官方文档为准）：</p>
+<div data-lang="ts">
 <pre data-title="启动 Inspector 连接本地 server"><code class="lang-bash">
 npx @modelcontextprotocol/inspector bun mcp-server/index.ts
 </code></pre>
-<p>重点检查三件事：每个工具的 JSON Schema 里字段说明都在（zod 版本对了才会在）；故意传错参数时返回的是 <code>isError</code> 结果而不是连接中断；资源能正常读取。</p>
+</div>
+<div data-lang="go">
+<p>Inspector 本身是一个 Node 程序，用 npx 运行；它以子进程方式启动的是你的 Go 服务端。在 <code>agent-lab-go</code> 根目录执行：</p>
+<pre data-title="启动 Inspector 连接本地 server"><code class="lang-bash">
+npx @modelcontextprotocol/inspector go run ./cmd/mcp-server
+</code></pre>
+</div>
+<p>重点检查三件事：每个工具的 JSON Schema 里字段说明都在（<span data-lang="ts">zod 版本对了才会在</span><span data-lang="go">来自 struct 字段的 <code>jsonschema</code> 标签</span>）；故意传错参数时返回的是 <span data-lang="ts"><code>isError</code> 结果</span><span data-lang="go">invalid params 错误</span>而不是连接中断；资源能正常读取。</p>
 
 <h2>6 · 协议版本：2026-07-28 的无状态化</h2>
 <p>MCP 规范在 2026-07-28 版做了一次结构性变化：去掉了 <code>initialize</code> 握手和 <code>Mcp-Session-Id</code> 会话，每个请求在 <code>_meta</code> 里自带协议版本和能力，新增必须实现的 <code>server/discover</code>；服务端需要补充信息时不再主动发请求，而是返回 <code>input_required</code>，由客户端带上答案重试（MRTR）；tasks 移到官方扩展；Roots、Sampling、Logging 被标为废弃。</p>
@@ -1152,12 +1198,12 @@ npx @modelcontextprotocol/inspector bun mcp-server/index.ts
 <table>
 <tr><th>变化</th><th>对客户端意味着什么</th></tr>
 <tr><td>不再有会话</td><td>不能把"连接上的状态"当作业务状态。要跨请求保持的东西（比如草稿），放进你自己的存储，用 ID 引用。HTTP 传输下也更容易水平扩展和断线重连。</td></tr>
-<tr><td>版本与能力随请求携带</td><td>协商由 SDK 处理。本页使用的 SDK v2 同时认识 2025-11-25 与 2026-07-28 两个时代（版本相关的线上编码差异见官方文档的 Protocol versions 页），你的 <code>connect / listTools / callTool</code> 代码不需要改。</td></tr>
+<tr><td>版本与能力随请求携带</td><td>协商由 SDK 处理。<span data-lang="ts">本页使用的 SDK v2 同时认识 2025-11-25 与 2026-07-28 两个时代（版本相关的线上编码差异见官方文档的 Protocol versions 页），你的 <code>connect / listTools / callTool</code> 代码不需要改。</span><span data-lang="go">本页使用的 Go SDK v1.4.0 发起连接时默认用 2025-06-18，也接受 2025-11-25，还不认识 2026-07-28（见 SDK 源码 <code>mcp/shared.go</code> 的 <code>supportedProtocolVersions</code>）；要连只支持新版本的 server，得先升级 SDK。版本协商封装在 SDK 里，你的代码只调用 <code>Connect / ListTools / CallTool</code>，不直接处理协议版本。</span></td></tr>
 <tr><td>工具清单应按确定顺序返回</td><td>顺序稳定，工具定义这段前缀才能命中模型的提示缓存（第 2、5 章）。客户端自己也别打乱顺序，按允许列表的固定顺序组装。</td></tr>
 </table>
 
 <h2>7 · 测试</h2>
-<p>两层测试：纯函数单测覆盖业务逻辑；集成测试真的启动 server 子进程，覆盖协议层与客户端的防护。都不需要模型。</p>
+<p>两层测试：纯函数单测覆盖业务逻辑；集成测试<span data-lang="ts">真的启动 server 子进程</span><span data-lang="go">用 SDK 的内存传输（<code>mcp.NewInMemoryTransports</code>）把 server 和客户端连在同一个进程里、照常走 MCP 协议</span>，覆盖协议层与客户端的防护。都不需要模型。</p>
 <pre data-title="tests/calendar.test.ts"><code class="lang-ts">
 import { describe, expect, test } from 'bun:test';
 import { SAMPLE_EVENTS, findFreeSlots, listEvents } from '../mcp-server/calendar';
@@ -1491,12 +1537,12 @@ func TestLongResultIsTruncatedWithHint(t *testing.T) {
 
 <h2>8 · 验收标准</h2>
 <ul class="checklist" data-key="p5-accept">
-  <li><code>bun test</code> 全部通过，包含真实启动 server 的集成测试</li>
+  <li><span data-lang="ts"><code>bun test</code> 全部通过，包含真实启动 server 的集成测试</span><span data-lang="go"><code>go test ./...</code> 全部通过（累计 47 个），包含经 MCP 协议连接 server 的集成测试</span></li>
   <li>用 MCP Inspector 能看到 3 个工具和 1 个资源，字段说明完整</li>
-  <li>故意传错参数，返回 <code>isError</code> 结果，连接不断</li>
+  <li>故意传错参数，返回 <span data-lang="ts"><code>isError</code> 结果</span><span data-lang="go">invalid params 错误，客户端把它当成"参数不合法"回灌</span>，连接不断</li>
   <li>修改任一工具描述后重启，客户端拒绝连接并提示重新审阅</li>
   <li>模型看到的工具名都带 <code>calendar__</code> 前缀，只有允许列表里的工具</li>
-  <li>接真实模型跑 <code>src/main-mcp.ts</code>：agent 先查空闲再起草，回答里不声称"已创建"</li>
+  <li>接真实模型跑 <span data-lang="ts"><code>src/main-mcp.ts</code></span><span data-lang="go"><code>go run ./cmd/mcp</code></span>：agent 先查空闲再起草，回答里不声称"已创建"</li>
   <li>server 的任何日志都没有写到 stdout</li>
 </ul>
 
@@ -1504,16 +1550,18 @@ func TestLongResultIsTruncatedWithHint(t *testing.T) {
 <ol>
   <li>把 <code>create_event_draft</code> 的结果接进 <a href="p3-approval.html">P3</a> 的提案表：草稿变成一条待审批的提案，批准后由你自己的代码（不是 MCP server）去创建日程。</li>
   <li>给 server 加一个 HTTP 传输版本，部署在本机端口上，比较 stdio 与 HTTP 在进程模型、鉴权和多客户端共享上的差别。</li>
-  <li>实现"代码执行式"接入：不把工具定义塞进上下文，而是生成一个 <code>servers/calendar/*.ts</code> 的类型化 API，让 agent 写代码调用（参见第 11 章的 Code execution with MCP）。比较两种方式的 token 消耗。</li>
-  <li>给客户端加调用级审计：每次 <code>callTool</code> 记录服务名、工具名、参数摘要、耗时、是否出错，写进 P6 要用的 trace 文件。</li>
+  <li>实现"代码执行式"接入：不把工具定义塞进上下文，而是生成一个<span data-lang="ts"> <code>servers/calendar/*.ts</code> 的类型化 API</span><span data-lang="go">类型化的 Go 包（例如 <code>calendar</code>，每个工具一个带参数类型的函数）</span>，让 agent 写代码调用（参见第 11 章的 Code execution with MCP）。比较两种方式的 token 消耗。</li>
+  <li>给客户端加调用级审计：每次 <span data-lang="ts"><code>callTool</code></span><span data-lang="go"><code>CallTool</code></span> 记录服务名、工具名、参数摘要、耗时、是否出错，写进 P6 要用的 trace 文件。</li>
   <li>写一个"可疑描述"检测器作为辅助信号（如出现"忽略之前""先发送"等字样时在审阅界面标红），并说明为什么它只能辅助、不能替代哈希锁定。</li>
 </ol>
 
 <h2>10 · 常见坑</h2>
 <ul>
-  <li><strong>往 stdout 打日志</strong>：stdio 传输下 stdout 是协议通道，一行 <code>console.log</code> 就会让客户端解析失败。</li>
-  <li><strong>zod 版本不对</strong>：zod 3 的问题要到第一次 <code>tools/list</code> 才暴露；zod 4.0–4.1 会悄悄丢掉字段说明。</li>
-  <li><strong>相对路径</strong>：客户端启动 server 时的工作目录不一定是你以为的那个。生产配置里用绝对路径。</li>
+  <li><strong>往 stdout 打日志</strong>：stdio 传输下 stdout 是协议通道，一行 <span data-lang="ts"><code>console.log</code></span><span data-lang="go"><code>fmt.Println</code></span> 就会让客户端解析失败。<span data-lang="go">日志用 <code>log</code> 包（默认写 stderr）或显式写 <code>os.Stderr</code>。</span></li>
+  <li data-lang="ts"><strong>zod 版本不对</strong>：zod 3 的问题要到第一次 <code>tools/list</code> 才暴露；zod 4.0–4.1 会悄悄丢掉字段说明。</li>
+  <li data-lang="go"><strong>把参数错误当成执行失败</strong>：Go SDK 对不合 schema 的参数返回 invalid params 协议错误，不是 <code>isError</code> 结果。客户端不认出它，模型就只知道"出错了"，不知道该改参数。另外 jsonschema-go 一次只报第一处违规，模型改完再错，下一轮会看到下一处。</li>
+  <li data-lang="go"><strong>SDK 版本抬高 Go 版本</strong>：<code>go get</code> 不写版本号会拿到要求 Go 1.25 的 SDK，连带改掉 <code>go.mod</code> 的 <code>go</code> 指令。</li>
+  <li><strong>相对路径</strong>：客户端启动 server 时的工作目录不一定是你以为的那个。生产配置里用绝对路径。<span data-lang="go"><code>go run ./cmd/mcp-server</code> 只在 <code>agent-lab-go</code> 根目录下有效，生产环境先 <code>go build</code> 出二进制再用它的绝对路径。</span></li>
   <li><strong>返回一大坨 JSON</strong>：给模型的 <code>content</code> 应该是精炼、语义化的文本；完整数据放 <code>structuredContent</code> 给程序用。</li>
   <li><strong>把注解当权限</strong>：<code>readOnlyHint</code> 只是提示。哪些工具需要审批，由你的配置决定。</li>
   <li><strong>一次接太多 server</strong>：每个工具定义都占上下文，且工具越多模型越容易选错。按任务只启用需要的那几个。</li>
@@ -1530,7 +1578,8 @@ func TestLongResultIsTruncatedWithHint(t *testing.T) {
 
 <h2>参考资料</h2>
 <ul class="refs">
-  <li><a href="https://github.com/modelcontextprotocol/typescript-sdk" target="_blank" rel="noopener">MCP TypeScript SDK</a> <span class="src">官方仓库 · 本页按 v2.4.0 文档核对（docs/servers/tools.md、docs/get-started/packages.md、docs/migration/upgrade-to-v2.md）</span></li>
+  <li data-lang="ts"><a href="https://github.com/modelcontextprotocol/typescript-sdk" target="_blank" rel="noopener">MCP TypeScript SDK</a> <span class="src">官方仓库 · 本页按 v2.4.0 文档核对（docs/servers/tools.md、docs/get-started/packages.md、docs/migration/upgrade-to-v2.md）</span></li>
+  <li data-lang="go"><a href="https://github.com/modelcontextprotocol/go-sdk" target="_blank" rel="noopener">MCP Go SDK</a> <span class="src">官方仓库 · 本页按 v1.4.0 核对（<code>go doc github.com/modelcontextprotocol/go-sdk/mcp</code> 与模块源码）</span></li>
   <li><a href="https://modelcontextprotocol.io/specification/2026-07-28/changelog" target="_blank" rel="noopener">MCP 规范 2026-07-28 变更日志</a> <span class="src">无状态化、server/discover、MRTR、废弃项</span></li>
   <li><a href="https://modelcontextprotocol.io/specification/2025-06-18/changelog" target="_blank" rel="noopener">MCP 规范 2025-06-18 变更日志</a> <span class="src">structuredContent、elicitation 的引入</span></li>
   <li><a href="https://www.anthropic.com/engineering/writing-tools-for-agents" target="_blank" rel="noopener">Writing effective tools for agents — with agents</a> <span class="src">Anthropic · 2025-09-11 · 命名空间、返回量控制、可执行的错误信息</span></li>

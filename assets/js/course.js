@@ -199,7 +199,7 @@
     toc.append(Course.el('b', { text: '本页目录' }));
     const links = heads.map((h, i) => {
       if (!h.id) h.id = 's' + (i + 1);
-      const a = Course.el('a', { href: '#' + h.id, text: h.textContent.replace(/^\d+\s*·\s*/, '') });
+      const a = Course.el('a', { href: '#' + h.id, html: h.innerHTML.replace(/^\s*\d+\s*·\s*/, '') }); // 标题里可能有按语言切换的 span
       toc.append(a);
       return a;
     });
@@ -298,40 +298,61 @@
   }
 
   // ---------- TypeScript / Go 双版本 ----------
-  // 一个 lang-ts 块后面紧跟 lang-go 块时，合成一组并加切换按钮；选择对全站生效并记住
+  // 全站一个选择，记在 html[data-code-lang]，CSS 按它隐藏另一种语言的内容：
+  // - 课程自写的 lang-ts 代码块后面紧跟 lang-go 块时，自动合成一组并加切换按钮；
+  // - 正文里与语言相关的说法、命令、文件路径写成 <span data-lang="ts">…</span><span data-lang="go">…</span>，
+  //   整段或整块（含命令代码块）用 <div data-lang="…"> 包起来。
+  // 切换入口：每组代码上方、页面标题下的总开关、侧边栏底部，三处同步。
   const LANGS = { ts: 'TypeScript', go: 'Go' };
+  const langSwitch = () =>
+    Course.el('div', { class: 'lang-switch', role: 'group', 'aria-label': '代码语言' },
+      Object.entries(LANGS).map(([k, text]) => Course.el('button', { type: 'button', 'data-pick': k, text })));
+
   function setupCodeLangs() {
-    const groups = [];
+    const article = document.getElementById('content');
     document.querySelectorAll('pre > code.lang-ts').forEach((code) => {
       const pre = code.parentElement;
       const alt = pre.nextElementSibling;
       if (!alt || alt.tagName !== 'PRE' || !alt.querySelector(':scope > code.lang-go')) return;
       const group = Course.el('div', { class: 'code-langs' });
-      const bar = Course.el('div', { class: 'lang-switch', role: 'group', 'aria-label': '代码语言' });
       pre.before(group);
-      group.append(bar, pre, alt);
-      group.panes = { ts: pre, go: alt };
-      for (const [k, label] of Object.entries(LANGS)) {
-        bar.append(Course.el('button', { type: 'button', 'data-lang': k, text: label, onclick: () => choose(k, group) }));
-      }
-      groups.push(group);
+      pre.dataset.lang = 'ts';
+      alt.dataset.lang = 'go';
+      group.append(langSwitch(), pre, alt);
     });
-    if (!groups.length) return;
-    const show = (lang) => {
-      for (const g of groups) {
-        for (const [k, pane] of Object.entries(g.panes)) pane.hidden = k !== lang;
-        g.querySelectorAll('.lang-switch button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.lang === lang)));
-      }
+    // 有语言相关内容的页面，在标题下给一个显眼的总开关
+    const meta = article && article.querySelector('.meta');
+    if (meta && article.querySelector('[data-lang]')) {
+      meta.after(Course.el('div', { class: 'lang-bar' }, [
+        Course.el('b', { text: '代码语言' }),
+        langSwitch(),
+        Course.el('span', { text: '全站生效：代码、命令、文件路径和相关说明一起切换' }),
+      ]));
+    }
+    const sideTools = document.querySelector('.sidebar-tools');
+    if (sideTools) sideTools.prepend(langSwitch());
+
+    const sync = () => {
+      const lang = document.documentElement.dataset.codeLang === 'go' ? 'go' : 'ts';
+      document.querySelectorAll('[data-pick]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.pick === lang)));
     };
-    // 切换会改变上方所有代码块的高度；以被点的那组为锚点，保持它在屏幕上的位置不动
-    const choose = (lang, anchor) => {
-      const before = anchor.getBoundingClientRect().top;
-      show(lang);
-      store.set('codeLang', lang);
-      scrollBy({ top: anchor.getBoundingClientRect().top - before, behavior: 'instant' });
+    // 切换会改变上方内容的高度：以被点的按钮（侧边栏里点的则以正文里第一个可见元素）为锚点，保持它在屏幕上不动
+    const anchorFor = (btn) => {
+      if (article && article.contains(btn)) return btn;
+      return article && [...article.children].find((n) => n.getClientRects().length && n.getBoundingClientRect().bottom > 0);
     };
-    const saved = store.get('codeLang', 'ts');
-    show(LANGS[saved] ? saved : 'ts');
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-pick]');
+      if (!btn || !LANGS[btn.dataset.pick]) return;
+      const anchor = anchorFor(btn);
+      const before = anchor && anchor.getBoundingClientRect().top;
+      document.documentElement.dataset.codeLang = btn.dataset.pick;
+      store.set('codeLang', btn.dataset.pick);
+      sync();
+      if (anchor) scrollBy({ top: anchor.getBoundingClientRect().top - before, behavior: 'instant' });
+    });
+    if (store.get('codeLang', 'ts') === 'go') document.documentElement.dataset.codeLang = 'go';
+    sync();
   }
 
   // ---------- 表格横向滚动 ----------

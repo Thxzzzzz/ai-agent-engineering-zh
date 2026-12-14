@@ -328,7 +328,8 @@ func NewResearchTool(model Model) Tool {
 </div>
 
 <h2>6 · 动手：一个最小的 MCP server</h2>
-<p>下面用官方 TypeScript SDK（v2 包名 <code>@modelcontextprotocol/server</code>）写一个"月报导出"server，提供一个工具。SDK 的 API 在 v1 到 v2 之间有过不兼容的变化（例如 <code>server.tool()</code> 被 <code>registerTool()</code> 取代），<strong>实际使用时以官方仓库的当前文档为准</strong>。</p>
+<p data-lang="ts">下面用官方 TypeScript SDK（v2 包名 <code>@modelcontextprotocol/server</code>）写一个"月报导出"server，提供一个工具。SDK 的 API 在 v1 到 v2 之间有过不兼容的变化（例如 <code>server.tool()</code> 被 <code>registerTool()</code> 取代），<strong>实际使用时以官方仓库的当前文档为准</strong>。</p>
+<p data-lang="go">下面用官方 Go SDK（<code>github.com/modelcontextprotocol/go-sdk</code>，跟练项目 agent-lab-go 锁在 v1.4.0）写一个"月报导出"server，提供一个工具。输入输出用 struct 描述，泛型函数 <code>mcp.AddTool</code> 在工具没给 schema 时据此推断 inputSchema / outputSchema（内部用的就是第 3 章的 jsonschema-go）；下面先推断出 inputSchema、补上格式约束再传进去。SDK 迭代很快，不同版本的细节有出入（例如参数不合 schema 时的返回方式），<strong>实际使用时以官方仓库的当前文档为准</strong>。</p>
 
 <pre data-title="report-server.ts（结构示意，基于官方 TS SDK v2 文档）"><code class="lang-ts">
 import { McpServer } from '@modelcontextprotocol/server';
@@ -621,6 +622,7 @@ description: 生成部门月报。当用户要求导出、汇总或核对某个�
   <li><a href="https://openai.github.io/openai-agents-js/" target="_blank" rel="noopener">OpenAI Agents SDK（TypeScript）</a> <span class="src">OpenAI · handoff 与 agents as tools</span></li>
   <li><a href="https://modelcontextprotocol.io/specification/versioning" target="_blank" rel="noopener">MCP 版本说明</a> · <a href="https://modelcontextprotocol.io/specification/2026-07-28/changelog" target="_blank" rel="noopener">2026-07-28 变更日志</a> · <a href="https://modelcontextprotocol.io/specification/2025-11-25/changelog" target="_blank" rel="noopener">2025-11-25 变更日志</a> · <a href="https://modelcontextprotocol.io/specification/2025-06-18/changelog" target="_blank" rel="noopener">2025-06-18 变更日志</a> <span class="src">Model Context Protocol</span></li>
   <li><a href="https://github.com/modelcontextprotocol/typescript-sdk" target="_blank" rel="noopener">MCP TypeScript SDK</a> <span class="src">官方仓库 · 以当前文档为准</span></li>
+  <li data-lang="go"><a href="https://github.com/modelcontextprotocol/go-sdk" target="_blank" rel="noopener">MCP Go SDK</a> <span class="src">官方仓库 · 以当前文档为准</span></li>
   <li><a href="https://www.anthropic.com/engineering/writing-tools-for-agents" target="_blank" rel="noopener">Writing effective tools for agents — with agents</a> <span class="src">Anthropic · 2025-09-11</span></li>
   <li><a href="https://www.anthropic.com/engineering/code-execution-with-mcp" target="_blank" rel="noopener">Code execution with MCP</a> <span class="src">Anthropic · 2025-11-04</span></li>
   <li><a href="https://www.linuxfoundation.org/press/linux-foundation-announces-the-formation-of-the-agentic-ai-foundation" target="_blank" rel="noopener">Linux Foundation 宣布成立 Agentic AI Foundation</a> <span class="src">2025-12-09</span></li>

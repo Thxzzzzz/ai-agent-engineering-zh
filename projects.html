@@ -17,13 +17,13 @@
 <article id="content">
 <div class="eyebrow">跟练项目 · 总览</div>
 <h1>跟练项目：一个仓库，长成一套 agent 系统</h1>
-<p class="lead">读懂原理只是一半。七个跟练项目都在同一个仓库 <code>agent-lab</code> 里累积：后一个项目直接复用前一个的代码，最后长成一个有审批、有记忆、接得上 MCP、有评测、能驾驭编码 agent 的系统——这就是你作品集里的第一件作品。</p>
-<div class="meta"><span>总计约 18 小时</span><span>语言：TypeScript（Bun 运行时）</span><span>全部可以离线跑测试</span></div>
+<p class="lead">读懂原理只是一半。七个跟练项目都在同一个仓库 <code>agent-lab</code> 里累积<span data-lang="go">（Go 版叫 <code>agent-lab-go</code>）</span>：后一个项目直接复用前一个的代码，最后长成一个有审批、有记忆、接得上 MCP、有评测、能驾驭编码 agent 的系统——这就是你作品集里的第一件作品。</p>
+<div class="meta"><span>总计约 18 小时</span><span>语言：<span data-lang="ts">TypeScript（Bun 运行时）</span><span data-lang="go">Go 1.24+</span></span><span>全部可以离线跑测试</span></div>
 
 <div class="goals"><b>这一页帮你</b>
 <ul>
   <li>看清七个项目的先后关系，以及各自练的是哪几章的能力</li>
-  <li>把开发环境搭好：Bun、TypeScript、zod、目录约定、环境变量</li>
+  <li>把开发环境搭好：<span data-lang="ts">Bun、TypeScript、zod</span><span data-lang="go">Go、go mod、jsonschema-go</span>、目录约定、环境变量</li>
   <li>理解"假模型"测试法：为什么 agent 代码也能写确定性的单元测试</li>
   <li>知道怎么接一个真实模型，以及怎么把这个仓库包装成作品</li>
 </ul></div>
@@ -56,7 +56,8 @@
 </figure>
 
 <div class="callout tip"><b>完整参考实现：TypeScript 版 <code>agent-lab/</code>，Go 版 <code>agent-lab-go/</code></b>
-<p>P1–P7 的全部代码都已在一个统一的 <code>agent-lab</code> 项目里实现并跑通：<code>bun test</code> 全部通过、<code>tsc</code> 严格模式无错。Go 版 <code>agent-lab-go</code> 功能对等，<code>go vet</code> 无误、<code>go test ./...</code> 全部通过，测试与 TS 版一一对应。各项目页里的代码就是从这两个目录直接生成的，代码块上方可以切换 TypeScript / Go（选择会记住）。建议先按页面自己写，卡住了再对照；运行方式见 <a href="agent-lab/README.md">agent-lab/README.md</a> 与 <a href="agent-lab-go/README.md">agent-lab-go/README.md</a>。</p></div>
+<p data-lang="ts">P1–P7 的全部代码都已在一个统一的 <code>agent-lab</code> 项目里实现并跑通：<code>bun test</code> 全部通过、<code>tsc</code> 严格模式无错。Go 版 <code>agent-lab-go</code> 功能对等，<code>go vet</code> 无误、<code>go test ./...</code> 全部通过，测试与 TS 版一一对应。各项目页里的代码就是从这两个目录直接生成的，代码块上方可以切换 TypeScript / Go（选择会记住）。建议先按页面自己写，卡住了再对照；运行方式见 <a href="agent-lab/README.md">agent-lab/README.md</a> 与 <a href="agent-lab-go/README.md">agent-lab-go/README.md</a>。</p>
+<p data-lang="go">P1–P7 的全部代码都已实现并跑通。Go 版在 <code>agent-lab-go</code>：<code>go vet ./...</code> 无误、<code>go test ./...</code> 全部通过，与 TypeScript 版 <code>agent-lab</code> 功能对等、测试一一对应。各项目页里的代码就是从这两个目录直接生成的，代码块上方可以切换 TypeScript / Go（选择会记住）。建议先按页面自己写，卡住了再对照；运行方式、TS 与 Go 的文件对照表以及两版的差异见 <a href="agent-lab-go/README.md">agent-lab-go/README.md</a>。</p></div>
 
 <h2>2 · 七个项目一览</h2>
 <div class="cards">
@@ -82,6 +83,7 @@
 </table>
 
 <h2>3 · 环境准备</h2>
+<div data-lang="ts">
 <ol class="steps">
 <li><strong>安装 Bun 1.3 以上。</strong>Bun 同时是运行时、包管理器和测试框架，TypeScript 不用编译就能直接跑。安装方式见 <a href="https://bun.sh" target="_blank" rel="noopener">bun.sh</a>，装好后 <code>bun --version</code> 确认版本。</li>
 <li><strong>初始化仓库。</strong>
@@ -143,9 +145,56 @@ LLM_MODEL=替换成模型名
 </code></pre></li>
 <li><strong>（可选）装一个格式化与检查工具</strong>，比如 Biome：<code>bun add -d @biomejs/biome</code>。不装也不影响任何项目。</li>
 </ol>
+</div>
+<div data-lang="go">
+<ol class="steps">
+<li><strong>安装 Go 1.24 以上。</strong>Go 自带构建、依赖管理（<code>go mod</code>）和测试（<code>go test</code>），不需要另装工具。整个项目是纯 Go，不需要 cgo 和 C 编译器——P3 起用的 SQLite 驱动 <code>modernc.org/sqlite</code> 也是纯 Go 的。安装方式见 <a href="https://go.dev/doc/install" target="_blank" rel="noopener">go.dev/doc/install</a>，装好后 <code>go version</code> 确认版本。</li>
+<li><strong>初始化仓库。</strong>模块名用 <code>agentlab</code>，和参考实现一致，各包的导入路径就是 <code>agentlab/agent</code>、<code>agentlab/model</code> 这样。
+<pre data-title="终端"><code class="lang-bash">
+mkdir agent-lab-go &amp;&amp; cd agent-lab-go &amp;&amp; git init
+go mod init agentlab                            # 生成 go.mod
+go mod edit -go=1.24.0                          # 声明最低 Go 版本，与参考实现一致；不改就是你本机的版本号
+go get github.com/google/jsonschema-go@v0.4.4   # 从 struct 推导 JSON Schema 并校验参数，承担 TS 版 zod 的角色
+mkdir -p model/openai schema tools agent cmd/agent notes prompts
+</code></pre></li>
+<li><strong>其余依赖做到哪个项目再加，版本钉成和参考实现一样。</strong>每个项目动手前 <code>go get</code> 它要的依赖；代码写好后跑一次 <code>go mod tidy</code>，它会把已经被 import 的依赖标成直接依赖、补齐间接依赖和 <code>go.sum</code>（还没被 import 的会被去掉，用到时再 <code>go get</code>）。
+<pre data-title="终端"><code class="lang-bash">
+go get golang.org/x/sync@v0.19.0                       # P2：errgroup，限制并发的批处理
+go get modernc.org/sqlite@v1.46.1                      # P3：纯 Go 的 SQLite 驱动
+go get github.com/modelcontextprotocol/go-sdk@v1.4.0   # P5：MCP 官方 Go SDK，服务端与客户端都用它
+</code></pre>
+做完 P5 后，<code>go.mod</code> 的开头应该和参考实现一样（后面还有一段 <code>// indirect</code> 的间接依赖，由 go 命令维护，不用手写）：
+<pre data-title="go.mod"><code>
+module agentlab
+
+go 1.24.0
+
+require (
+	github.com/google/jsonschema-go v0.4.4
+	github.com/modelcontextprotocol/go-sdk v1.4.0
+	golang.org/x/sync v0.19.0
+	modernc.org/sqlite v1.46.1
+)
+</code></pre>
+<div class="callout warn"><b>别随手 <code>go get …@latest</code></b><p><code>modernc.org/sqlite</code> 锁在 v1.46.1、MCP Go SDK 锁在 v1.4.0，都是"要求 Go ≤ 1.24 的最新版本"；更新的版本要求 Go 1.25 或 1.26，<code>@latest</code> 会把 <code>go.mod</code> 里的 go 版本一起抬高。检查与测试用 <code>go vet ./...</code> 和 <code>go test ./...</code>：编译不过时测试根本跑不起来，<code>go vet</code> 再补上编译器不管的可疑写法——两个都要跑。</p></div></li>
+<li><strong>准备环境变量。</strong>复制成 <code>.env</code> 并填好。Go 不会自动读取 <code>.env</code>，运行前先把它导入当前终端（每开一个新终端导入一次）。<code>.env</code> 加进 <code>.gitignore</code>，密钥永远不进仓库。
+<pre data-title=".env.example"><code class="lang-bash">
+# 任意 OpenAI Chat Completions 兼容端点：云厂商、模型网关，或本机推理服务
+LLM_BASE_URL=https://api.example.com/v1
+LLM_API_KEY=替换成你的密钥
+LLM_MODEL=替换成模型名
+</code></pre>
+<pre data-title="终端"><code class="lang-bash">
+cp .env.example .env    # 填入上面三项
+set -a; source .env; set +a
+</code></pre></li>
+<li><strong>（可选）装一个更严格的检查工具</strong>，比如 staticcheck：<code>go install honnef.co/go/tools/cmd/staticcheck@latest</code>。格式化用自带的 <code>gofmt</code>（或编辑器保存时自动跑）就够了。不装也不影响任何项目。</li>
+</ol>
+</div>
 
 <h3>目录约定</h3>
 <p>所有项目共用一套目录。现在不用一次建全，做到哪个项目就加哪个目录：</p>
+<div data-lang="ts">
 <pre data-title="agent-lab/"><code>
 src/
   model.ts                 # 模型契约：Message、ToolCall、Model 接口（P1）
@@ -164,6 +213,27 @@ harness/                   # 编码 agent 驾驭器（P7）
 prompts/                   # 提示词文件，第一行写版本号（P2 起）
 tests/                     # bun test
 </code></pre>
+</div>
+<div data-lang="go">
+<pre data-title="agent-lab-go/"><code>
+go.mod  go.sum             # 模块 agentlab 与依赖锁定
+model/model.go             # 模型契约：Message、ToolCall、Model 接口（P1）
+model/fake.go              # 测试用的假模型（P1）
+model/openai/compatible.go # 真实模型适配器（P1）
+schema/  tools/  agent/    # struct 推导与校验 schema、工具、agent 循环（P1）
+cmd/&lt;命令&gt;/main.go         # 命令行入口，一个命令一个目录：agent、triage、cli…（P1 起）
+structured/                # 结构化输出：单一工具 + 校验重试（P2）
+triage/                    # 分诊管线（P2）
+prompts/                   # 提示词文件，第一行写版本号；用 go:embed 嵌进程序（P2 起）
+store/                     # SQLite 与迁移（P3 起）
+proposals/  outbox/  policy/  # 提案、发件箱与发送器、策略（P3）
+memory/                    # 长期记忆（P4）
+mcpserver/  mcpclient/     # 自己写的 MCP 服务器、接入 MCP 服务器（P5）
+evals/                     # 评测集与评测运行器（P6）
+harness/                   # 编码 agent 驾驭器（P7）
+# 测试和被测代码放在同一个包里：agent/loop_test.go、triage/triage_test.go…，go test ./... 一次跑完
+</code></pre>
+</div>
 
 <h2>4 · 假模型：让 agent 代码也能写确定性测试</h2>
 <p>agent 难测，是因为模型的输出不确定。但仔细看，你写的代码里<strong>真正需要测的几乎都不是模型</strong>，而是"模型回了某种东西之后，你的代码怎么处理"：工具名写错了怎么办、参数不合法怎么办、拒答怎么办、输出被截断怎么办、同一个动作批准两次怎么办。</p>
@@ -173,11 +243,11 @@ tests/                     # bun test
 <div class="diagram">
 <svg viewBox="0 0 720 220" width="720" role="img" aria-label="假模型测试的工作方式">
   <g data-k="test"><rect class="box g" x="20" y="80" width="140" height="64" rx="10"/><text class="tb" x="90" y="108" text-anchor="middle">测试用例</text><text class="ts" x="90" y="128" text-anchor="middle">写好剧本与断言</text></g>
-  <g data-k="code"><rect class="box a" x="290" y="80" width="140" height="64" rx="10"/><text class="tb" x="360" y="108" text-anchor="middle">被测代码</text><text class="ts" x="360" y="128" text-anchor="middle">runAgent 等</text></g>
+  <g data-k="code"><rect class="box a" x="290" y="80" width="140" height="64" rx="10"/><text class="tb" x="360" y="108" text-anchor="middle">被测代码</text><text class="ts" x="360" y="128" text-anchor="middle" data-lang="ts">runAgent 等</text><text class="ts" x="360" y="128" text-anchor="middle" data-lang="go">agent.Run 等</text></g>
   <g data-k="fake"><rect class="box w" x="560" y="80" width="140" height="64" rx="10"/><text class="tb" x="630" y="108" text-anchor="middle">FakeModel</text><text class="ts" x="630" y="128" text-anchor="middle">按剧本逐条回复</text></g>
-  <g data-k="rec"><rect class="box m" x="560" y="170" width="140" height="40" rx="8"/><text class="t" x="630" y="195" text-anchor="middle">requests[]</text></g>
+  <g data-k="rec"><rect class="box m" x="560" y="170" width="140" height="40" rx="8"/><text class="t" x="630" y="195" text-anchor="middle" data-lang="ts">requests[]</text><text class="t" x="630" y="195" text-anchor="middle" data-lang="go">Requests()</text></g>
   <g data-k="e1"><path class="line" d="M160 112 H290" marker-end="url(#arr)"/><text class="ts" x="225" y="104" text-anchor="middle">调用</text></g>
-  <g data-k="e2"><path class="line a" d="M430 104 H560" marker-end="url(#arr-a)"/><text class="ts" x="495" y="96" text-anchor="middle">generate()</text></g>
+  <g data-k="e2"><path class="line a" d="M430 104 H560" marker-end="url(#arr-a)"/><text class="ts" x="495" y="96" text-anchor="middle" data-lang="ts">generate()</text><text class="ts" x="495" y="96" text-anchor="middle" data-lang="go">Generate()</text></g>
   <g data-k="e3"><path class="line b" d="M560 124 H430" marker-end="url(#arr-b)"/><text class="ts" x="495" y="142" text-anchor="middle">剧本里的下一条</text></g>
   <g data-k="e4"><path class="line" d="M630 144 V170" marker-end="url(#arr)"/></g>
   <g data-k="e5"><path class="line g dash" d="M560 190 C300 190 120 190 90 144" marker-end="url(#arr-g)"/><text class="ts" x="330" y="210" text-anchor="middle">断言：第 2 轮的上下文里有工具结果吗？</text></g>
@@ -185,10 +255,10 @@ tests/                     # bun test
 </div>
 <ol class="anim-steps">
   <li data-show="test" data-hl="test">测试先写好剧本：第 1 次回一个工具调用，第 2 次回一句最终答复。剧本可以故意"使坏"：写错工具名、给不合法的参数、直接拒答。</li>
-  <li data-show="code e1" data-hl="code e1">测试调用被测代码，比如 <code>runAgent(目标, { model: fake, … })</code>。被测代码不知道对面是假的。</li>
+  <li data-show="code e1" data-hl="code e1">测试调用被测代码，比如 <span data-lang="ts"><code>runAgent(目标, { model: fake, … })</code></span><span data-lang="go"><code>agent.Run(ctx, 目标, agent.Options{Model: fake, …})</code></span>。被测代码不知道对面是假的。</li>
   <li data-show="fake e2" data-hl="e2 fake">被测代码按正常流程请求模型。</li>
   <li data-show="e3" data-hl="e3 code">FakeModel 返回剧本里的下一条。剧本用完了还被调用，它会直接报错——"多调了一次模型"本身就是 bug。</li>
-  <li data-show="rec e4" data-hl="e4 rec">每次收到的请求都存一份快照（注意要复制，否则之后的 push 会改到它）。</li>
+  <li data-show="rec e4" data-hl="e4 rec">每次收到的请求都存一份快照（注意要复制，否则之后的 <span data-lang="ts">push</span><span data-lang="go">append</span> 会改到它）。</li>
   <li data-show="e5" data-hl="e5 test">测试断言请求快照与最终结果。这样测的是<strong>你的代码</strong>，完全确定，毫秒级跑完，不花一分钱。</li>
 </ol>
 <figcaption>真实模型只在两个地方出现：手动实跑，以及 P6 的评测。单元测试一律用假模型。</figcaption>
@@ -208,14 +278,14 @@ tests/                     # bun test
 <div class="callout warn"><b>选一个支持工具调用的模型</b><p>P1 起所有项目都依赖工具调用（function calling）。本机小模型要确认它的模型卡写明支持 tools；不支持的模型会直接无视工具定义，你会看到 agent 一轮就"答完"了。</p></div>
 
 <h2>6 · 把仓库变成作品</h2>
-<p>面试官和合作者看作品时，最想知道的是三件事：你解决了什么问题、你的设计取舍、你怎么证明它是好的。做完七个项目后，按下面的清单整理 <code>agent-lab</code>：</p>
+<p>面试官和合作者看作品时，最想知道的是三件事：你解决了什么问题、你的设计取舍、你怎么证明它是好的。做完七个项目后，按下面的清单整理 <span data-lang="ts"><code>agent-lab</code></span><span data-lang="go"><code>agent-lab-go</code></span>：</p>
 <ul class="checklist" data-key="portfolio">
   <li><strong>README 第一屏</strong>：一句话说清它做什么、一张架构图、一段 30 秒的演示录屏或 GIF。</li>
   <li><strong>设计决策记录（ADR）</strong>：每个关键取舍一页，写"背景、选项、决定、后果"。比如"为什么用单一工具做结构化输出""为什么自动更新用失效而不是删除"。</li>
   <li><strong>评测数字</strong>：P6 的评测集规模、通过率、pass^k，以及一次"改了什么、分数怎么变"的前后对比。</li>
   <li><strong>失败故事</strong>：挑两三个你在 trace 里抓到的真实失败，写清现象、根因和修法。这比任何功能列表都更能说明你的水平。</li>
   <li><strong>安全与边界</strong>：写明哪些动作需要审批、哪些数据不出本机、提示注入怎么防。</li>
-  <li><strong>一键复现</strong>：<code>bun install && bun test</code> 不需要任何密钥就能全绿。</li>
+  <li><strong>一键复现</strong>：<span data-lang="ts"><code>bun install && bun test</code></span><span data-lang="go"><code>go test ./...</code></span> 不需要任何密钥就能全绿。</li>
 </ul>
 
 <div class="quiz" data-answer="3">
@@ -239,8 +309,10 @@ tests/                     # bun test
 
 <h2>参考资料</h2>
 <ul class="refs">
-  <li><a href="https://bun.sh/docs" target="_blank" rel="noopener">Bun 文档</a> <span class="src">运行时、包管理、bun test、bun:sqlite</span></li>
-  <li><a href="https://zod.dev/json-schema" target="_blank" rel="noopener">Zod：JSON Schema</a> <span class="src">z.toJSONSchema 的用法与选项</span></li>
+  <li data-lang="ts"><a href="https://bun.sh/docs" target="_blank" rel="noopener">Bun 文档</a> <span class="src">运行时、包管理、bun test、bun:sqlite</span></li>
+  <li data-lang="ts"><a href="https://zod.dev/json-schema" target="_blank" rel="noopener">Zod：JSON Schema</a> <span class="src">z.toJSONSchema 的用法与选项</span></li>
+  <li data-lang="go"><a href="https://go.dev/doc/" target="_blank" rel="noopener">Go 文档</a> <span class="src">安装、模块与 go.mod、go test</span></li>
+  <li data-lang="go"><a href="https://pkg.go.dev/github.com/google/jsonschema-go/jsonschema" target="_blank" rel="noopener">jsonschema-go</a> <span class="src">Google · 从 Go 类型推导 JSON Schema（For）与校验（Resolve、Validate）</span></li>
   <li><a href="https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create" target="_blank" rel="noopener">Chat Completions API 参考</a> <span class="src">OpenAI · tools、tool_calls 与 finish_reason 的字段定义</span></li>
   <li><a href="https://www.anthropic.com/engineering/building-effective-agents" target="_blank" rel="noopener">Building effective agents</a> <span class="src">Anthropic · 2024-12-19 · "先直接用 API 写"的建议</span></li>
 </ul>
