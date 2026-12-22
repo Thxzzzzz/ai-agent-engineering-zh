@@ -2,6 +2,8 @@
 
 一套中文引导式教程：从"会调模型 API"到"能设计、交付并长期运维一个生产级 agent 系统"的高级工程师。
 
+觉得文字太多，可以先玩互动版[《拼出一个 Agent》](https://thxzzzzz.github.io/build-an-agent-zh/)：14 个零件，每个约 3 分钟，边动手边学。
+
 - **17 章理论**：agent loop、模型工程、结构化输出与工具、上下文工程、记忆、检索、人在回路、安全、可靠执行、协议（MCP / A2A / Skills）、长任务与编码 agent、评测、可观测与成本、参考架构，以及常驻多任务的 Super Agent。
 - **真实项目复盘**：对照全课知识点，逐条复盘 niuma-agent 与 devtask 因缺少哪些知识而没做好（31 条有证据的发现），每条对比"缺这块知识时"与"有这块知识时"的设计，附整改清单。
 - **名作研读**：Claude Code（官方文档与社区分析）、Codex CLI、Gemini CLI、OpenHands、SWE-agent、Aider、Letta、LangGraph、goose、DeepSeek Harness，每篇固定到具体提交、附源码行号链接，并对照课程章节与复盘条目。
